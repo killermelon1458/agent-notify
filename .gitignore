@@ -1,0 +1,8 @@
+.work-state.md
+.codex/
+__pycache__/
+*.py[cod]
+.env
+config.json
+*.sqlite*
+*.jsonl
