@@ -1,0 +1,199 @@
+import argparse
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+import agent_notify as notify
+import install
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.home = self.root / "home with spaces"
+        self.home.mkdir()
+        self.bindir = self.home / ".local/bin"
+        self.bindir.mkdir(parents=True)
+        self.codex = self.root / "codex home"
+        self.claude = self.root / "claude home"
+        self.codex.mkdir()
+        self.claude.mkdir()
+        stack.enter_context(patch.object(Path, "home", return_value=self.home))
+        stack.enter_context(patch.dict(os.environ, {
+            "CODEX_HOME": str(self.codex),
+            "CLAUDE_CONFIG_DIR": str(self.claude),
+            "XDG_CONFIG_HOME": str(self.root / "config home"),
+            "XDG_STATE_HOME": str(self.root / "state home"),
+        }))
+        original_umask = os.umask(0o077)
+        self.addCleanup(os.umask, original_umask)
+        self.output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def run_installer(self, action="install", agents=None, no_systemd=True, legacy_env=None):
+        return install.configure(argparse.Namespace(action=action, agents=agents,
+                                                     no_systemd=no_systemd, legacy_env=legacy_env))
+
+    def state(self):
+        return json.loads((notify.state_path() / "installation.json").read_text())
+
+    def test_install_reinstall_update_uninstall_and_preserve_unrelated_settings(self):
+        settings = self.claude / "settings.json"
+        bash_hook = {"hooks": [{"type": "command", "command": "/unrelated/tool"}]}
+        base = {"permissions": {"deny": ["Read(/private)"]}, "hooks": {"PreToolUse": [bash_hook]}}
+        settings.write_text(json.dumps(base))
+        instructions = self.codex / "AGENTS.override.md"
+        instructions.write_text("Existing agent instructions without trailing newline")
+        original = instructions.read_bytes()
+        codex_config = self.codex / "config.toml"
+        codex_config.write_text('model = "existing"\n')
+        self.run_installer(agents=["claude"])
+        self.assertEqual(self.state()["agents"], ["claude"])
+        self.assertFalse((self.codex / "AGENTS.md").exists())
+        self.assertEqual(stat.S_IMODE((self.bindir / "agent-notify").stat().st_mode), 0o700)
+        config = notify.config_path()
+        self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+        initial = settings.read_bytes()
+        self.run_installer(agents=["claude"])
+        self.assertEqual(settings.read_bytes(), initial)
+        self.run_installer(agents=["codex"])
+        self.assertEqual(self.state()["agents"], ["claude", "codex"])
+        self.assertEqual(instructions.read_text().count(notify.MARKER), 1)
+        self.assertEqual(codex_config.read_text(), 'model = "existing"\n')
+        self.assertEqual(self.state()["codex"], str(instructions))
+        # Exercise replacing the installed copy from a later checkout.
+        release = self.root / "next checkout"
+        release.mkdir()
+        deployed = self.bindir / "agent-notify"
+        (release / "agent_notify.py").write_bytes(deployed.read_bytes() + b"\n# Updated release\n")
+        with patch.object(install, "SOURCE", release):
+            self.run_installer("update")
+        self.assertTrue(deployed.read_bytes().endswith(b"# Updated release\n"))
+        user_change = json.loads(settings.read_text())
+        user_change["theme"] = "new"
+        settings.write_text(json.dumps(user_change))
+        self.run_installer("uninstall", agents=["claude"])
+        self.assertEqual(json.loads(settings.read_text()), {**base, "theme": "new"})
+        self.assertEqual(self.state()["agents"], ["codex"])
+        self.run_installer("uninstall")
+        self.assertEqual(instructions.read_bytes(), original)
+        self.assertFalse(deployed.exists())
+        self.assertTrue(config.is_file())
+        self.run_installer("uninstall")
+
+    def test_existing_json_without_hooks_is_restored(self):
+        settings = self.claude / "settings.json"
+        settings.write_text('{"theme": "dark"}')
+        self.run_installer(agents=["claude"])
+        self.run_installer("uninstall")
+        self.assertEqual(json.loads(settings.read_text()), {"theme": "dark"})
+
+    def test_migration_and_rollback_back_up_private_files(self):
+        legacy_env = self.root / "credentials"
+        legacy_env.write_text(
+            "export NOTIFY_PUSHOVER_APP_TOKEN='" + "A" * 30 + "'\n"
+            "export NOTIFY_PUSHOVER_MALACHI_USER_KEY=" + "B" * 30 + "\n"
+            "export UNRELATED_SECRET=never-copy-this-value\n"
+        )
+        originals = {}
+        for agent in notify.AGENTS:
+            script = self.bindir / f"{agent}-notify.py"
+            script.write_text("# legacy executable\n")
+            wrapper = self.bindir / f"{agent}-notify-wrapper.sh"
+            wrapper.write_text(f"#!/bin/bash\nsource {legacy_env}\nexec python3 {script}\n")
+            wrapper.chmod(0o750)
+            originals[wrapper] = wrapper.read_bytes()
+        codex_config = self.codex / "config.toml"
+        codex_wrapper = self.bindir / "codex-notify-wrapper.sh"
+        codex_config.write_text(
+            'model = "test"\n\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\n'
+            f'type = "command"\ncommand = "{codex_wrapper}"\n\n'
+            '[hooks.state]\n\n[hooks.state.other]\nenabled = true\n'
+        )
+        initial = codex_config.read_bytes()
+        self.run_installer(legacy_env=legacy_env)
+        record = self.state()
+        for wrapper in originals:
+            self.assertEqual(wrapper.read_bytes(), install.SHIM)
+        self.assertNotIn("Stop", tomllib.loads(codex_config.read_text())["hooks"])
+        self.assertEqual(notify.load_config(notify.config_path())["pushover"]["user"], "B" * 30)
+        for entry in record["legacy"].values():
+            backup = Path(entry["backup"])
+            self.assertEqual(stat.S_IMODE(backup.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+            self.assertEqual(backup.read_bytes(), originals[Path(entry["wrapper"])])
+        self.assertIn("UNRELATED_SECRET", legacy_env.read_text())
+        self.assertNotIn("never-copy-this-value", notify.config_path().read_text())
+        self.assertNotIn("A" * 30, self.output.getvalue())
+        self.run_installer("rollback")
+        self.assertEqual(codex_config.read_bytes(), initial)
+        self.assertFalse((self.claude / "settings.json").exists())
+        for wrapper, original in originals.items():
+            self.assertEqual(wrapper.read_bytes(), original)
+            self.assertEqual(stat.S_IMODE(wrapper.stat().st_mode), 0o750)
+
+    def test_migration_refuses_to_evaluate_shell(self):
+        config = self.root / "legacy"
+        sentry = self.root / "side-effect"
+        config.write_text(
+            f"export NOTIFY_PUSHOVER_APP_TOKEN=$(touch {sentry})\n"
+            "export NOTIFY_PUSHOVER_MALACHI_USER_KEY=" + "B" * 30
+        )
+        with self.assertRaisesRegex(ValueError, "literal"):
+            install.migration_keys(config)
+        self.assertFalse(sentry.exists())
+
+    def test_mixed_codex_hook_configuration_is_preserved(self):
+        configuration = self.codex / "config.toml"
+        wrapper = self.bindir / "codex-notify-wrapper.sh"
+        configuration.write_text(
+            '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\n'
+            f'command = "{wrapper}"\n'
+            '[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "/unrelated/check"\n'
+        )
+        before = configuration.read_bytes()
+        install.remove_codex_legacy(configuration, wrapper, install.Transaction(notify.state_path()))
+        self.assertEqual(configuration.read_bytes(), before)
+
+    def test_service_lifecycle_and_failure_undo_with_mocked_systemctl(self):
+        calls = []
+
+        def service(*args, **kwargs):
+            calls.append(args[0])
+            return subprocess.CompletedProcess(args[0], 0)
+
+        unit = self.root / "config home/systemd/user" / install.UNIT
+        with patch.object(install.subprocess, "run", side_effect=service):
+            self.run_installer(agents=["codex"], no_systemd=False)
+            self.assertIn("watch-codex", unit.read_text())
+            self.run_installer("update", no_systemd=None)
+            self.run_installer("uninstall")
+        self.assertFalse(unit.exists())
+        self.assertIn(["systemctl", "--user", "disable", "--now", install.UNIT], calls)
+
+        def reject(*args, **kwargs):
+            if "enable" in args[0]:
+                raise subprocess.CalledProcessError(1, args[0])
+            return subprocess.CompletedProcess(args[0], 0)
+
+        with patch.object(install.subprocess, "run", side_effect=reject):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.run_installer(agents=["codex", "claude"], no_systemd=False)
+        self.assertFalse(unit.exists())
+        self.assertFalse((self.bindir / "agent-notify").exists())
+        self.assertFalse((self.claude / "settings.json").exists())
+        self.assertFalse((self.codex / "AGENTS.md").exists())
+        self.assertEqual(self.state()["agents"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
