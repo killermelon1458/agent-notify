@@ -250,6 +250,19 @@ def codex_event(meta, record):
     return None
 
 
+def codex_stop_event(payload):
+    """Translate Codex's native Stop hook payload without interpreting its text."""
+    if not isinstance(payload, dict):
+        return None
+    session = clean(payload.get("session_id"))
+    turn = clean(payload.get("turn_id"))
+    cwd = clean(payload.get("cwd"))
+    if not session or not turn or not cwd:
+        return None
+    summary = clean(payload.get("last_assistant_message"))
+    return Event("codex", "completion", session, cwd, turn, summary)
+
+
 def decode(raw):
     try:
         return object_or_empty(json.loads(raw))
@@ -482,6 +495,12 @@ def hook(path):
         guarded_dispatch(claude_event(payload), path)
 
 
+def codex_stop(path):
+    raw = sys.stdin.buffer.read(MAX_RECORD + 1)
+    payload = decode(raw) if len(raw) <= MAX_RECORD else {}
+    guarded_dispatch(codex_stop_event(payload), path)
+
+
 def doctor(path):
     load_config(path)
     print("Pushover configuration: private, valid key format")
@@ -526,7 +545,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=config_path())
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("doctor", "test", "hook-claude"):
+    for action in ("doctor", "test", "hook-claude", "stop-codex"):
         actions.add_parser(action)
     actions.add_parser("watch-codex").add_argument(
         "--codex-home", type=Path,
@@ -536,6 +555,8 @@ def main():
     try:
         if args.action == "hook-claude":
             hook(args.config)
+        elif args.action == "stop-codex":
+            codex_stop(args.config)
         elif args.action == "watch-codex":
             watch(args.codex_home, args.config)
         elif args.action == "test":

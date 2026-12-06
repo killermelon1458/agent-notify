@@ -39,6 +39,28 @@ def bytes_record(record):
 
 
 class EventTests(unittest.TestCase):
+    def test_unmarked_native_codex_stop_dispatches_once(self):
+        payload = {
+            "session_id": "native-session",
+            "turn_id": "native-turn",
+            "cwd": "/work/native-project",
+            "last_assistant_message": "The requested work is blocked pending your decision.",
+        }
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ), patch.object(notify, "load_config", return_value={
+            "pushover": {"token": "A" * 30, "user": "B" * 30}
+        }), patch.object(notify, "push") as push:
+            with patch.object(notify, "notification", return_value=("title", "message")):
+                event = notify.codex_stop_event(payload)
+                self.assertEqual(event.summary, payload["last_assistant_message"])
+                notify.dispatch(event, Path(temp) / "unused.json")
+                notify.dispatch(notify.codex_stop_event(payload), Path(temp) / "unused.json")
+            push.assert_called_once_with(
+                {"pushover": {"token": "A" * 30, "user": "B" * 30}},
+                "title", "message",
+            )
+
     def test_codex_completion_only_on_final_marker_and_terminal_record(self):
         message = "Changed the tests.\n" + notify.MARKER
         result = notify.codex_event(CODEX, codex(last_agent_message=message))
