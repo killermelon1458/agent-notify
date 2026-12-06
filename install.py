@@ -15,14 +15,12 @@ import tempfile
 import time
 import tomllib
 
-from agent_notify import AGENTS, INSTRUCTION, config_path, load_config, state_path, xdg
+from agent_notify import AGENTS, config_path, load_config, state_path, xdg
 
 SOURCE = Path(__file__).resolve().parent
 UNIT = "agent-notify-codex.service"
 START = "<!-- agent-notify:begin -->"
 END = "<!-- agent-notify:end -->"
-INSTRUCTIONS = f"{START}\n{INSTRUCTION}\n{END}\n"
-BLOCK = re.compile(r"(?m)^" + re.escape(START) + r"\n.*?^" + re.escape(END) + r"\n?", re.S)
 SHIM = b"#!/bin/sh\n# Muted by agent-notify migration.\nexit 0\n"
 HOOKS = ("UserPromptSubmit", "Stop", "StopFailure")
 KEYS = {"NOTIFY_PUSHOVER_APP_TOKEN": "token", "NOTIFY_PUSHOVER_MALACHI_USER_KEY": "user"}
@@ -156,20 +154,64 @@ def edit_claude(path, command, add, tx, originally_present=True, had_hooks=True)
             tx.write(path, dump(doc))
 
 
-def edit_instructions(path, add, tx, originally_present=True):
-    before = path.read_text() if path.is_file() else ""
-    matches = list(BLOCK.finditer(before))
-    if before.count(START) != len(matches) or before.count(END) != len(matches) or len(matches) > 1:
+def codex_command(binary, config):
+    command = shlex.join([str(binary), "--config", str(config), "stop-codex"])
+    return f"if [ -x {shlex.quote(str(binary))} ]; then {command}; fi; exit 0"
+
+
+def edit_codex(path, command, add, tx, originally_present):
+    doc = read_json(path)
+    before = copy.deepcopy(doc)
+    hooks = doc.setdefault("hooks", {})
+    groups = hooks.get("Stop", [])
+    found = False
+    emptied = set()
+    for index, group in enumerate(groups):
+        kept = []
+        for item in group["hooks"]:
+            if item.get("command") != command:
+                kept.append(item)
+            elif add and not found:
+                kept.append(item)
+                found = True
+        if not kept and group["hooks"]:
+            emptied.add(index)
+        group["hooks"] = kept
+    if add and not found:
+        groups.append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
+    # Keep empty interior groups so later hook identities and trust do not shift.
+    while len(groups) - 1 in emptied:
+        groups.pop()
+    if groups:
+        hooks["Stop"] = groups
+    elif emptied:
+        hooks.pop("Stop", None)
+    if not hooks and ("hooks" not in before or not originally_present):
+        doc.pop("hooks", None)
+    if doc != before:
+        if not doc and not originally_present:
+            tx.remove(path)
+        else:
+            tx.write(path, dump(doc))
+
+
+def remove_instructions(path, tx, originally_present):
+    if not path.is_file():
+        return
+    before = path.read_bytes()
+    block = re.compile(
+        rb"(?m)^" + re.escape(START.encode()) + rb"\r?\n.*?^"
+        + re.escape(END.encode()) + rb"\r?(?:\n|$)", re.S
+    )
+    matches = list(block.finditer(before))
+    if before.count(START.encode()) != len(matches) or before.count(END.encode()) != len(matches):
         raise ValueError(f"Malformed agent-notify instruction block in {path}")
-    if matches:
-        after = BLOCK.sub(INSTRUCTIONS if add else "", before)
-    else:
-        after = INSTRUCTIONS + before if add else before
+    after = block.sub(b"", before)
     if after != before:
         if not after and not originally_present:
             tx.remove(path)
         else:
-            tx.write(path, after.encode())
+            tx.write(path, after)
 
 
 def remove_codex_legacy(path, wrapper, tx):
@@ -280,7 +322,7 @@ def service_text(binary, config, state, home):
     ))
     env = unit_quote("XDG_STATE_HOME=" + str(state.parent)).replace("$$", "$")
     return (
-        "# Managed by agent-notify\n[Unit]\nDescription=Agent Notify Codex rollout watcher\n\n"
+        "# Managed by agent-notify\n[Unit]\nDescription=Agent Notify Codex quota watcher\n\n"
         f"[Service]\nType=simple\nEnvironment={env}\n"
         f"ExecStart=:{command}\nRestart=on-failure\nRestartSec=3\nUMask=0077\n\n"
         "[Install]\nWantedBy=default.target\n"
@@ -318,6 +360,8 @@ def maintain(args, state):
         "claude": Path(data.get("claude", claude_home / "settings.json")),
     }
     command = data.get("claude_command", claude_command(binary, cfg))
+    codex_hooks = paths["codex_home"] / "hooks.json"
+    stop_command = data.get("codex_command", codex_command(binary, cfg))
     removing = args.action in ("uninstall", "rollback")
     if args.action == "update" and not current:
         raise ValueError("No integrations are installed. Run install first.")
@@ -362,7 +406,18 @@ def maintain(args, state):
             if "codex" not in current:
                 data["codex_original"] = paths["codex"].exists()
                 tx.write(state / "codex-installed", str(time.time()).encode())
-            edit_instructions(paths["codex"], "codex" in desired, tx, data["codex_original"])
+            if "codex_hooks_original" not in data:
+                data["codex_hooks_original"] = codex_hooks.exists()
+            if "codex" in desired:
+                if not data.get("codex_command"):
+                    tx.remember(paths["codex_home"] / "config.toml")
+                data["codex_command"] = stop_command
+            edit_codex(codex_hooks, stop_command, "codex" in desired, tx,
+                       data["codex_hooks_original"])
+            remove_instructions(paths["codex"], tx, data["codex_original"])
+            if "codex" not in desired:
+                data.pop("codex_command", None)
+                data.pop("codex_hooks_original", None)
         if new_systemd:
             service = service_text(binary, cfg, state, paths["codex_home"])
             tx.write(unit, service, mode=0o644)
@@ -400,11 +455,14 @@ def maintain(args, state):
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
             if old_systemd:
                 subprocess.run(["systemctl", "--user", "enable", "--now", UNIT], check=False)
+                subprocess.run(["systemctl", "--user", "restart", UNIT], check=False)
         raise
     print("Installed integrations:", ", ".join(sorted(desired)) or "none")
     print("Private configuration:", cfg)
     if tx.directory:
         print("Backup snapshot:", tx.directory)
+    if "codex" in desired:
+        print("Review and trust the Agent Notify Stop hook in Codex with /hooks.")
     if "codex" in desired and not new_systemd:
         print(f"Start the Codex watcher with {shlex.join([str(binary), '--config', str(cfg), 'watch-codex', '--codex-home', str(paths['codex_home'])])}")
     return 0

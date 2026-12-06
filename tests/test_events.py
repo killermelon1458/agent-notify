@@ -35,6 +35,10 @@ def claude(kind="Stop", **fields):
     return {**CLAUDE, "hook_event_name": kind, **fields}
 
 
+def codex_meta(meta=CODEX):
+    return bytes_record({"type": "session_meta", "payload": meta})
+
+
 def bytes_record(record):
     return json.dumps(record).encode() + b"\n"
 
@@ -47,9 +51,9 @@ class EventTests(unittest.TestCase):
             "pushover": {"token": "A" * 30, "user": "B" * 30}
         }), patch.object(notify, "push") as push:
             transcript = Path(temp) / "rollout.jsonl"
-            transcript.write_bytes(bytes_record(codex(last_agent_message="No marker.")))
+            transcript.write_bytes(codex_meta() + bytes_record(codex(last_agent_message="No marker.")))
             payload = {
-                "session_id": "session-one", "turn_id": "turn-one",
+                "hook_event_name": "Stop", "session_id": "session-one", "turn_id": "turn-one",
                 "cwd": "/work/native-project", "transcript_path": str(transcript),
                 "last_assistant_message": "The requested work is blocked pending your decision.",
             }
@@ -97,9 +101,9 @@ class EventTests(unittest.TestCase):
             transcript = Path(temp) / "rollout.jsonl"
             retryable = codex(error={"codex_error_info": "rate_limit_exceeded",
                                      "message": "Retry after a short delay."})
-            transcript.write_bytes(bytes_record(retryable))
+            transcript.write_bytes(codex_meta() + bytes_record(retryable))
             event = notify.resolve_codex_stop({
-                "session_id": CODEX["id"], "turn_id": "turn-one",
+                "hook_event_name": "Stop", "session_id": CODEX["id"], "turn_id": "turn-one",
                 "cwd": CODEX["cwd"], "transcript_path": str(transcript),
                 "last_assistant_message": "Try again shortly.",
             }, timeout=0)
@@ -114,7 +118,7 @@ class EventTests(unittest.TestCase):
             transcript.write_bytes(bytes_record({
                 "type": "session_meta", "payload": {**CODEX},
             }) + bytes_record(codex("task_started")))
-            stop = {"session_id": CODEX["id"], "turn_id": "turn-one",
+            stop = {"hook_event_name": "Stop", "session_id": CODEX["id"], "turn_id": "turn-one",
                     "cwd": CODEX["cwd"], "transcript_path": str(transcript),
                     "last_assistant_message": "Usage limit reached."}
             error_record = codex(error={"codex_error_info": "usage_limit_exceeded",
@@ -141,6 +145,33 @@ class EventTests(unittest.TestCase):
                 notify.dispatch(event, Path(temp) / "unused.json")
                 notify.dispatch(notify.codex_event(CODEX, error_record), Path(temp) / "unused.json")
                 push.assert_called_once()
+
+    def test_codex_stop_missing_or_mismatched_terminal_never_preempts_quota(self):
+        with tempfile.TemporaryDirectory() as temp:
+            transcript = Path(temp) / "rollout.jsonl"
+            stop = {"hook_event_name": "Stop", "session_id": CODEX["id"],
+                    "turn_id": "turn-one", "cwd": CODEX["cwd"],
+                    "transcript_path": str(transcript)}
+            normal = bytes_record(codex())
+            for data in (codex_meta() + normal[:-1],
+                         codex_meta({**CODEX, "id": "another"}) + normal,
+                         codex_meta() + bytes_record(codex(turn_id="another")),
+                         codex_meta() + bytes_record(codex("turn_aborted"))):
+                transcript.write_bytes(data)
+                self.assertIsNone(notify.resolve_codex_stop(stop, timeout=0))
+            self.assertEqual(notify.resolve_codex_stop({**stop, "transcript_path": None}).category,
+                             "completion")
+
+    def test_codex_hook_launch_failure_is_nonblocking(self):
+        with patch.object(notify.sys, "stdin") as stdin, \
+                patch.object(notify.subprocess, "Popen", side_effect=OSError), \
+                patch.object(notify.sys, "stderr") as stderr:
+            stdin.buffer.read.return_value = bytes_record({
+                "hook_event_name": "Stop", "session_id": CODEX["id"],
+                "turn_id": "turn-one", "cwd": CODEX["cwd"],
+            })
+            notify.codex_stop(Path("/missing.json"))
+            self.assertTrue(stderr.write.called)
 
     def test_source_filters_nested_workers_and_exec(self):
         record = codex(last_agent_message=notify.MARKER)

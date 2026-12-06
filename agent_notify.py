@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from urllib.error import URLError
@@ -250,7 +251,7 @@ def codex_event(meta, record):
 
 def codex_stop_event(payload):
     """Translate Codex's native Stop hook payload without interpreting its text."""
-    if not isinstance(payload, dict):
+    if object_or_empty(payload).get("hook_event_name") != "Stop":
         return None
     session = clean(payload.get("session_id"))
     turn = clean(payload.get("turn_id"))
@@ -494,63 +495,82 @@ def hook(path):
 
 
 def codex_stop(path):
-    raw = sys.stdin.buffer.read(MAX_RECORD + 1)
-    if len(raw) > MAX_RECORD:
-        return
-    command = [sys.executable, str(Path(__file__).resolve()), "--config", str(path),
-               "resolve-codex-stop"]
     try:
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, start_new_session=True)
-        process.stdin.write(raw)
-        process.stdin.close()
-    except OSError:
-        # Hook failures must not prevent Codex from returning control normally.
-        return
+        raw = sys.stdin.buffer.read(MAX_RECORD + 1)
+        if len(raw) > MAX_RECORD or codex_stop_event(decode(raw)) is None:
+            return
+        command = [sys.executable, str(Path(__file__).resolve()), "--config",
+                   str(path.resolve()), "resolve-codex-stop"]
+        # No inherited hook pipes. Codex can finish the turn as soon as we exit.
+        # TemporaryFile is private and unlinked, and avoids blocking on a child pipe.
+        with tempfile.TemporaryFile() as payload:
+            payload.write(raw)
+            payload.seek(0)
+            subprocess.Popen(command, stdin=payload, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, ValueError):
+        print("agent-notify: could not launch Codex Stop resolver", file=sys.stderr)
 
 
-def codex_terminal_record(transcript, session, turn, timeout=5.0):
-    """Wait for Codex's post-Stop terminal record for exactly this session and turn."""
+def codex_terminal_record(path, session, turn, timeout):
+    """Wait for a complete JSONL terminal row after the synchronous Stop returns."""
     deadline = time.monotonic() + timeout
-    path = Path(transcript) if transcript else None
+    scanned = None
     while True:
-        if path is not None:
-            try:
-                with path.open("rb") as stream:
-                    size = os.fstat(stream.fileno()).st_size
-                    stream.seek(max(0, size - MAX_RECORD - 1))
-                    if stream.tell():
-                        stream.readline()  # Discard a possibly partial first row.
-                    rows = stream.read(MAX_RECORD + 1).splitlines()
-                for raw in reversed(rows):
-                    record = decode(raw)
-                    payload = object_or_empty(record.get("payload"))
-                    if (record.get("type") == "event_msg"
-                            and payload.get("type") in ("task_complete", "turn_complete")
-                            and clean(payload.get("turn_id")) == turn
-                            and payload.get("root_turn_id") in (None, turn)):
-                        return record
-            except OSError:
-                pass
-        if time.monotonic() >= deadline:
+        try:
+            with path.open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                version = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+                if version != scanned:
+                    scanned = version
+                    meta = decode(stream.readline(MAX_RECORD + 1))
+                    if meta.get("type") == "session_meta":
+                        fields = object_or_empty(meta.get("payload"))
+                        if (clean(fields.get("id")) or clean(fields.get("session_id"))) != session:
+                            return None
+                        stream.seek(max(0, info.st_size - 2 * MAX_RECORD))
+                        if stream.tell():
+                            stream.readline(MAX_RECORD + 1)
+                        rows = stream.read(2 * MAX_RECORD).splitlines(keepends=True)
+                        for raw in reversed(rows):
+                            if not raw.endswith(b"\n") or len(raw) > MAX_RECORD:
+                                continue
+                            record = decode(raw)
+                            payload = object_or_empty(record.get("payload"))
+                            if (record.get("type") == "event_msg"
+                                    and payload.get("type") in (
+                                        "task_complete", "turn_complete", "turn_aborted")
+                                    and clean(payload.get("turn_id")) == turn
+                                    and payload.get("root_turn_id") in (None, turn)):
+                                return record
+        except OSError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return None
-        time.sleep(0.05)
+        time.sleep(min(0.2, remaining))
 
 
-def resolve_codex_stop(payload, timeout=5.0):
-    """Resolve Stop only after Codex persists its terminal quota/completion record."""
+def resolve_codex_stop(payload, timeout=120.0):
     event = codex_stop_event(payload)
     if event is None:
         return None
-    record = codex_terminal_record(payload.get("transcript_path"), event.session,
-                                   event.identity, timeout)
+    transcript = clean(payload.get("transcript_path"))
+    if not transcript:
+        # Codex can run Stop without a local history backend. In that case
+        # there is no rollout for the quota watcher to correlate.
+        return event
+    record = codex_terminal_record(Path(transcript), event.session, event.identity, timeout)
     if record is None:
-        return event  # Preserve native Stop semantics if this Codex version omits the row.
-    meta = {"source": "cli", "id": event.session, "cwd": event.cwd}
-    quota = codex_event(meta, record)
-    terminal = object_or_empty(record.get("payload"))
+        # A continuing Stop hook can run past any timeout. Never send a
+        # speculative completion that could precede a later quota failure.
+        return None
+    terminal = record["payload"]
+    if terminal.get("type") == "turn_aborted":
+        return None
     if terminal.get("error") is not None:
-        return quota  # Failed or retryable terminal turns are not completions.
+        meta = {"source": "cli", "id": event.session, "cwd": event.cwd}
+        return codex_event(meta, record)
     return event
 
 
@@ -573,21 +593,28 @@ def doctor(path):
                      for event in ("UserPromptSubmit", "Stop", "StopFailure"))
             print("Claude Code hooks:", "registered" if ok else "missing or disabled")
         else:
-            instruction_ok = settings.is_file() and INSTRUCTION in settings.read_text()
-            rollout_ok = (Path(installed["codex_home"]) / "sessions").is_dir()
-            print("Codex completion instructions:", "installed" if instruction_ok else "missing")
-            print("Codex rollout directory:", "present" if rollout_ok else "waiting for first session")
+            home = Path(installed["codex_home"])
+            hooks = home / "hooks.json"
+            command = installed.get("codex_command")
+            hook_ok = False
+            if command and hooks.is_file():
+                groups = json.loads(hooks.read_text()).get("hooks", {}).get("Stop", [])
+                hook_ok = any(item.get("command") == command for group in groups
+                              for item in group.get("hooks", []))
+            print("Codex native Stop hook:", "registered (check trust in /hooks)"
+                  if hook_ok else "missing")
+            print("Codex rollout directory:",
+                  "present" if (home / "sessions").is_dir() else "waiting for first session")
+            ok = hook_ok
             if installed["systemd"]:
                 status = subprocess.run(
                     ["systemctl", "--user", "is-active", "--quiet", "agent-notify-codex.service"],
                     check=False,
                 )
-                print("Codex watcher:", "active" if status.returncode == 0 else "inactive")
-                ok = instruction_ok and status.returncode == 0
+                print("Codex quota watcher:", "active" if status.returncode == 0 else "inactive")
+                ok = ok and status.returncode == 0
             else:
-                ok = instruction_ok
-                print("Codex watcher: manual mode; check the foreground process")
-        healthy = healthy and ok
+                print("Codex quota watcher: manual mode; check the foreground process")
     for agent in set(AGENTS) - set(installed["agents"]):
         print(f"{NAMES[agent]}: not installed")
     return 0 if healthy else 1

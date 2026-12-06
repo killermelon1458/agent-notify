@@ -3,7 +3,7 @@
 ## Boundaries
 
 - Keep Pushover delivery, notification formatting, and deduplication shared. Keep Codex and Claude classification separate and unit-testable.
-- Follow main-thread structured events and require an explicit assignment completion signal. Accept account usage exhaustion only at terminal failure. Keep context limits, transient throttling, background work, progress, and child agents silent.
+- Follow main-thread structured events. Use Codex native Stop and Claude’s explicit assignment completion signal. Accept account usage exhaustion only at terminal failure. Keep context limits, transient throttling, background work, progress, and child agents silent.
 - Scope the installer to user-level files. Preserve unrelated settings, hook registrations, and hook trust. Keep the legacy migration opt-in and reversible. Never stop agent sessions.
 - Use Python's standard library and ordinary Linux utilities. Avoid adding operational dependencies without a concrete portability requirement.
 

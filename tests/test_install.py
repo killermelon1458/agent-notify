@@ -54,6 +54,14 @@ class InstallerTests(unittest.TestCase):
         instructions = self.codex / "AGENTS.override.md"
         instructions.write_text("Existing agent instructions without trailing newline")
         original = instructions.read_bytes()
+        instructions.write_bytes(
+            f"{install.START}\n{notify.INSTRUCTION}\n{install.END}\n".encode() + original
+        )
+        hooks_path = self.codex / "hooks.json"
+        existing = {"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": "unrelated"}
+        ]}]}}
+        hooks_path.write_text(json.dumps(existing))
         codex_config = self.codex / "config.toml"
         codex_config.write_text('model = "existing"\n')
         self.run_installer(agents=["claude"])
@@ -67,7 +75,13 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(settings.read_bytes(), initial)
         self.run_installer(agents=["codex"])
         self.assertEqual(self.state()["agents"], ["claude", "codex"])
-        self.assertEqual(instructions.read_text().count(notify.MARKER), 1)
+        self.assertEqual(instructions.read_bytes(), original)
+        installed_hooks = hooks_path.read_bytes()
+        self.assertEqual(json.loads(installed_hooks)["hooks"]["Stop"][0],
+                         existing["hooks"]["Stop"][0])
+        self.assertIn("stop-codex", self.state()["codex_command"])
+        self.run_installer(agents=["codex"])
+        self.assertEqual(hooks_path.read_bytes(), installed_hooks)
         self.assertEqual(codex_config.read_text(), 'model = "existing"\n')
         self.assertEqual(self.state()["codex"], str(instructions))
         # Exercise replacing the installed copy from a later checkout.
@@ -86,6 +100,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.state()["agents"], ["codex"])
         self.run_installer("uninstall")
         self.assertEqual(instructions.read_bytes(), original)
+        self.assertEqual(json.loads(hooks_path.read_text()), existing)
         self.assertFalse(deployed.exists())
         self.assertTrue(config.is_file())
         self.run_installer("uninstall")
@@ -136,6 +151,7 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("A" * 30, self.output.getvalue())
         self.run_installer("rollback")
         self.assertEqual(codex_config.read_bytes(), initial)
+        self.assertFalse((self.codex / "hooks.json").exists())
         self.assertFalse((self.claude / "settings.json").exists())
         for wrapper, original in originals.items():
             self.assertEqual(wrapper.read_bytes(), original)
