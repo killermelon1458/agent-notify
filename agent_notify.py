@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Claude hooks, a Codex rollout consumer, and Pushover delivery."""
+"""Agent lifecycle adapters, a Codex quota rollout consumer, and Pushover delivery."""
 import argparse
 import datetime as dt
 import hashlib
@@ -242,11 +242,9 @@ def codex_event(meta, record):
     if error is not None:
         details = object_or_empty(error)
         if details.get("codex_error_info") in ("usage_limit_exceeded", "usageLimitExceeded"):
-            return quota_event("codex", session, cwd, details, clean(details.get("message")))
-        return None
-    summary = completion_summary(payload.get("last_agent_message"))
-    if summary is not None:
-        return Event("codex", "completion", session, cwd, turn, summary)
+            event = quota_event("codex", session, cwd, details, clean(details.get("message")))
+            return Event("codex", "usage_limit", session, cwd, turn,
+                         reset=event.reset, intervention=event.intervention)
     return None
 
 
@@ -497,8 +495,63 @@ def hook(path):
 
 def codex_stop(path):
     raw = sys.stdin.buffer.read(MAX_RECORD + 1)
-    payload = decode(raw) if len(raw) <= MAX_RECORD else {}
-    guarded_dispatch(codex_stop_event(payload), path)
+    if len(raw) > MAX_RECORD:
+        return
+    command = [sys.executable, str(Path(__file__).resolve()), "--config", str(path),
+               "resolve-codex-stop"]
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, start_new_session=True)
+        process.stdin.write(raw)
+        process.stdin.close()
+    except OSError:
+        # Hook failures must not prevent Codex from returning control normally.
+        return
+
+
+def codex_terminal_record(transcript, session, turn, timeout=5.0):
+    """Wait for Codex's post-Stop terminal record for exactly this session and turn."""
+    deadline = time.monotonic() + timeout
+    path = Path(transcript) if transcript else None
+    while True:
+        if path is not None:
+            try:
+                with path.open("rb") as stream:
+                    size = os.fstat(stream.fileno()).st_size
+                    stream.seek(max(0, size - MAX_RECORD - 1))
+                    if stream.tell():
+                        stream.readline()  # Discard a possibly partial first row.
+                    rows = stream.read(MAX_RECORD + 1).splitlines()
+                for raw in reversed(rows):
+                    record = decode(raw)
+                    payload = object_or_empty(record.get("payload"))
+                    if (record.get("type") == "event_msg"
+                            and payload.get("type") in ("task_complete", "turn_complete")
+                            and clean(payload.get("turn_id")) == turn
+                            and payload.get("root_turn_id") in (None, turn)):
+                        return record
+            except OSError:
+                pass
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
+def resolve_codex_stop(payload, timeout=5.0):
+    """Resolve Stop only after Codex persists its terminal quota/completion record."""
+    event = codex_stop_event(payload)
+    if event is None:
+        return None
+    record = codex_terminal_record(payload.get("transcript_path"), event.session,
+                                   event.identity, timeout)
+    if record is None:
+        return event  # Preserve native Stop semantics if this Codex version omits the row.
+    meta = {"source": "cli", "id": event.session, "cwd": event.cwd}
+    quota = codex_event(meta, record)
+    terminal = object_or_empty(record.get("payload"))
+    if terminal.get("error") is not None:
+        return quota  # Failed or retryable terminal turns are not completions.
+    return event
 
 
 def doctor(path):
@@ -545,7 +598,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=config_path())
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("doctor", "test", "hook-claude", "stop-codex"):
+    for action in ("doctor", "test", "hook-claude", "stop-codex", "resolve-codex-stop"):
         actions.add_parser(action)
     actions.add_parser("watch-codex").add_argument(
         "--codex-home", type=Path,
@@ -557,6 +610,10 @@ def main():
             hook(args.config)
         elif args.action == "stop-codex":
             codex_stop(args.config)
+        elif args.action == "resolve-codex-stop":
+            raw = sys.stdin.buffer.read(MAX_RECORD + 1)
+            payload = decode(raw) if len(raw) <= MAX_RECORD else {}
+            guarded_dispatch(resolve_codex_stop(payload), args.config)
         elif args.action == "watch-codex":
             watch(args.codex_home, args.config)
         elif args.action == "test":

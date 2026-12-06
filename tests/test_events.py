@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs
@@ -40,40 +41,40 @@ def bytes_record(record):
 
 class EventTests(unittest.TestCase):
     def test_unmarked_native_codex_stop_dispatches_once(self):
-        payload = {
-            "session_id": "native-session",
-            "turn_id": "native-turn",
-            "cwd": "/work/native-project",
-            "last_assistant_message": "The requested work is blocked pending your decision.",
-        }
         with tempfile.TemporaryDirectory() as temp, patch.dict(
             os.environ, {"XDG_STATE_HOME": temp}
         ), patch.object(notify, "load_config", return_value={
             "pushover": {"token": "A" * 30, "user": "B" * 30}
         }), patch.object(notify, "push") as push:
+            transcript = Path(temp) / "rollout.jsonl"
+            transcript.write_bytes(bytes_record(codex(last_agent_message="No marker.")))
+            payload = {
+                "session_id": "session-one", "turn_id": "turn-one",
+                "cwd": "/work/native-project", "transcript_path": str(transcript),
+                "last_assistant_message": "The requested work is blocked pending your decision.",
+            }
             with patch.object(notify, "notification", return_value=("title", "message")):
-                event = notify.codex_stop_event(payload)
+                event = notify.resolve_codex_stop(payload, timeout=0)
                 self.assertEqual(event.summary, payload["last_assistant_message"])
                 notify.dispatch(event, Path(temp) / "unused.json")
-                notify.dispatch(notify.codex_stop_event(payload), Path(temp) / "unused.json")
+                notify.dispatch(notify.resolve_codex_stop(payload, timeout=0),
+                                Path(temp) / "unused.json")
             push.assert_called_once_with(
                 {"pushover": {"token": "A" * 30, "user": "B" * 30}},
                 "title", "message",
             )
 
-    def test_codex_completion_only_on_final_marker_and_terminal_record(self):
-        message = "Changed the tests.\n" + notify.MARKER
-        result = notify.codex_event(CODEX, codex(last_agent_message=message))
-        self.assertEqual((result.category, result.identity, result.summary),
-                         ("completion", "turn-one", "Changed the tests."))
+    def test_codex_rollout_watcher_is_quota_only_with_or_without_marker(self):
+        for message in ("Ordinary completion.", "Ordinary completion.\n" + notify.MARKER):
+            with self.subTest(message=message):
+                self.assertIsNone(notify.codex_event(CODEX, codex(last_agent_message=message)))
         for item in (
-            codex("task_started", last_agent_message=message),
-            codex("agent_message", last_agent_message=message),
-            codex("turn_aborted", last_agent_message=message),
-            codex(last_agent_message="I finished the first task."),
-            codex(last_agent_message=message + "\nPlease choose an option"),
-            codex(last_agent_message=message, error={"codex_error_info": "other"}),
-            codex(last_agent_message=message, root_turn_id="parent"),
+            codex("task_started", last_agent_message=notify.MARKER),
+            codex("agent_message", last_agent_message=notify.MARKER),
+            codex("turn_aborted", last_agent_message=notify.MARKER),
+            codex(last_agent_message="Ordinary completion."),
+            codex(last_agent_message=notify.MARKER, error={"codex_error_info": "other"}),
+            codex(last_agent_message=notify.MARKER, root_turn_id="parent"),
         ):
             with self.subTest(item=item):
                 self.assertIsNone(notify.codex_event(CODEX, item))
@@ -90,6 +91,56 @@ class EventTests(unittest.TestCase):
                 CODEX, codex(error={**error, "codex_error_info": key})))
         self.assertIsNone(notify.codex_event(CODEX, codex("error", error=error)))
         self.assertIsNone(notify.codex_event(CODEX, codex("context_compacted", error=error)))
+
+    def test_codex_stop_suppresses_retryable_terminal_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            transcript = Path(temp) / "rollout.jsonl"
+            retryable = codex(error={"codex_error_info": "rate_limit_exceeded",
+                                     "message": "Retry after a short delay."})
+            transcript.write_bytes(bytes_record(retryable))
+            event = notify.resolve_codex_stop({
+                "session_id": CODEX["id"], "turn_id": "turn-one",
+                "cwd": CODEX["cwd"], "transcript_path": str(transcript),
+                "last_assistant_message": "Try again shortly.",
+            }, timeout=0)
+            self.assertIsNone(event)
+
+    def test_codex_stop_resolves_quota_written_after_hook_and_deduplicates(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ):
+            transcript = Path(temp) / "sessions" / "rollout-test.jsonl"
+            transcript.parent.mkdir()
+            transcript.write_bytes(bytes_record({
+                "type": "session_meta", "payload": {**CODEX},
+            }) + bytes_record(codex("task_started")))
+            stop = {"session_id": CODEX["id"], "turn_id": "turn-one",
+                    "cwd": CODEX["cwd"], "transcript_path": str(transcript),
+                    "last_assistant_message": "Usage limit reached."}
+            error_record = codex(error={"codex_error_info": "usage_limit_exceeded",
+                                        "message": CODEX_QUOTA})
+            resolved = []
+
+            def finish_after_stop():
+                resolved.append(notify.resolve_codex_stop(stop, timeout=2))
+
+            worker = threading.Thread(target=finish_after_stop)
+            worker.start()
+            time.sleep(0.1)
+            with transcript.open("ab") as stream:
+                stream.write(bytes_record(error_record))
+            worker.join(timeout=3)
+            self.assertFalse(worker.is_alive())
+            event = resolved[0]
+            self.assertEqual((event.category, event.session, event.identity),
+                             ("usage_limit", CODEX["id"], "turn-one"))
+            with patch.object(notify, "load_config", return_value={
+                "pushover": {"token": "A" * 30, "user": "B" * 30}
+            }), patch.object(notify, "notification", return_value=("title", "message")), \
+                    patch.object(notify, "push") as push:
+                notify.dispatch(event, Path(temp) / "unused.json")
+                notify.dispatch(notify.codex_event(CODEX, error_record), Path(temp) / "unused.json")
+                push.assert_called_once()
 
     def test_source_filters_nested_workers_and_exec(self):
         record = codex(last_agent_message=notify.MARKER)
@@ -176,8 +227,10 @@ class RolloutTests(unittest.TestCase):
             delivered = []
             since = dt.datetime.fromisoformat(STAMP).timestamp()
             watcher = notify.Rollouts(root, since, lambda event: delivered.append(event) if event else None)
-            done = codex(last_agent_message=notify.MARKER)
-            historical = {**done, "timestamp": "2026-01-01T07:00:00Z"}
+            done = codex(last_agent_message="Finished without a marker.")
+            historical = {**codex(error={"codex_error_info": "usage_limit_exceeded",
+                                         "message": CODEX_QUOTA}),
+                          "timestamp": "2026-01-01T07:00:00Z"}
             partial = bytes_record(done)
             paths = []
             for session in ("one", "two"):
@@ -189,10 +242,12 @@ class RolloutTests(unittest.TestCase):
             self.assertEqual(delivered, [])
             for p in paths:
                 with p.open("ab") as stream:
-                    stream.write(partial[40:])
+                    stream.write(partial[40:] + bytes_record(codex(
+                        last_agent_message="Finished with marker.\n" + notify.MARKER,
+                        turn_id="turn-two", root_turn_id="turn-two")))
             watcher.poll()
             watcher.poll()
-            self.assertEqual(collections.Counter(x.session for x in delivered), {"one": 1, "two": 1})
+            self.assertEqual(delivered, [])
 
 
 class DeliveryTests(unittest.TestCase):
