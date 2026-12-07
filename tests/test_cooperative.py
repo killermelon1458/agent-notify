@@ -102,7 +102,7 @@ class CooperativeTests(unittest.TestCase):
         self.assertEqual(self.cli("schedule", "--in", "2m", "--title", "x", stdin="A" * 30)[0], 1)
         self.push.assert_not_called()
 
-    def test_absolute_offset_and_inactive_timer(self):
+    def test_absolute_offset_and_scheduling_without_user_bus(self):
         from argparse import Namespace
         first = Namespace(at="2026-11-01T01:30-05:00", delay=None)
         second = Namespace(at="2026-11-01T01:30-06:00", delay=None)
@@ -112,6 +112,9 @@ class CooperativeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 notify.cooperative_due(Namespace(at=stamp, delay=None), now)
         self.active.return_value = False
+        self.assertEqual(self.cli("schedule", "--in", "2m", "--title", "x", stdin="body")[0], 0)
+        self.active.assert_not_called()
+        (notify.state_path() / "scheduler-installation.json").unlink()
         self.assertEqual(self.cli("schedule", "--in", "2m", "--title", "x", stdin="body")[0], 1)
 
     def test_due_delivery_and_interrupted_claim(self):

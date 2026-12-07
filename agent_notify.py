@@ -732,8 +732,6 @@ def cooperative(args):
                 scheduler = {}
             if object_or_empty(scheduler).get("config") != str(args.config.resolve()):
                 raise ValueError("Install the scheduler for these XDG paths with ./install.sh scheduler-install")
-            if not scheduler_active():
-                raise ValueError("Scheduled timer is inactive; run ./install.sh scheduler-install")
             try:
                 config = load_config(args.config, validate_agents=False)
             except (OSError, ValueError, RecursionError):

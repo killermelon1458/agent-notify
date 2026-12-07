@@ -178,7 +178,10 @@ with a one-second accuracy window. Under normal load, expect delivery on the
 next minute tick after the due time, plus network latency. The worker processes
 up to 20 jobs per tick. It loads the installed default private configuration at
 delivery time. Scheduling uses the same XDG configuration and state paths used
-to install the timer. `send` also accepts the global `--config PATH` option.
+to install the timer. Queue submission works from sandboxes without access to the
+user systemd bus. A job ID confirms persistence, even if the installed timer is
+temporarily stopped. Check timer health separately with `doctor` outside the sandbox.
+`send` also accepts the global `--config PATH` option.
 Pending jobs survive agent exit, terminal closure, SSH logout, and an ordinary
 reboot. Overdue jobs are picked up on the next available timer run, including
 after downtime. The timer does not wake a sleeping machine.
