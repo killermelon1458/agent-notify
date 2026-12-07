@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import json
 import os
@@ -12,6 +13,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 import agent_notify as notify
+
+REAL_PUSH = notify.push
 
 
 class CooperativeTests(unittest.TestCase):
@@ -72,6 +75,24 @@ class CooperativeTests(unittest.TestCase):
             self.assertEqual(json.loads(self.cli("history")[1])[0]["status"], expected)
         self.config.chmod(0o644)
         self.assertEqual(self.cli("send", "--title", "test", "--message", "body")[0], 1)
+
+    def test_connection_denial_is_definite_but_post_write_error_is_unknown(self):
+        self.push.side_effect = REAL_PUSH
+        with patch("http.client.HTTPSConnection.connect",
+                   side_effect=PermissionError(errno.EPERM, "private path")):
+            status, _, output = self.cli("send", "--title", "test", "--message", "body")
+        self.assertEqual(status, 1)
+        self.assertIn("Request was not sent", output)
+        self.assertIn("approval rule", output)
+        self.assertNotIn("private path", output)
+        self.assertEqual(json.loads(self.cli("history")[1])[0]["status"], "failed")
+        with patch.object(notify.CooperativeConnection, "request",
+                          side_effect=PermissionError(errno.EPERM, "after transmission")):
+            status, _, output = self.cli("send", "--title", "test", "--message", "body")
+        self.assertEqual(status, 1)
+        self.assertIn("check connectivity and the device", output)
+        self.assertNotIn("after transmission", output)
+        self.assertEqual(json.loads(self.cli("history")[1])[0]["status"], "unknown")
 
     def test_lengths_and_empty_content(self):
         title = "π" * notify.TITLE_LIMIT

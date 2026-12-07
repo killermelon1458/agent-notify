@@ -213,3 +213,49 @@ from the upgrade's private snapshot. Preserve any later unrelated edits and
 the cooperative queue, credentials, and automatic event database. Reload and
 restart the existing automatic watcher after restoring its runtime, then
 open fresh agent sessions. If Codex requests a new trust review, use `/hooks`.
+
+### Codex permissions for cooperative commands
+
+With a restricted Codex sandbox, the automatic Stop hook can deliver even when
+a cooperative shell command cannot open a network socket or write the private
+queue. The installed executable uses `/usr/bin/python3 -I` (Python 3.11 or
+later) so the command does not load Python modules from the working directory,
+`PYTHONPATH`, or the user site. Keep it and its parent directories writable
+only by trusted accounts. Review changes to that executable before updating an
+installation with a persistent allow rule.
+
+If you authorize cooperative sends and queue access, add this rule to a
+**separate** `agent-notify.rules` file under `${CODEX_HOME:-$HOME/.codex}/rules/`.
+Replace the executable path with the literal absolute installation path. Leave
+existing rules in place.
+
+```python
+prefix_rule(
+    pattern=["/home/YOUR_USER/.local/bin/agent-notify",
+             ["send", "schedule", "scheduled", "unschedule", "history"]],
+    decision="allow",
+    justification="Use the installed Agent Notify cooperative commands",
+)
+```
+
+Restart the Codex client to load the rule. Use the literal absolute executable
+path in a standalone invocation. Tilde expansion, environment assignments,
+pipelines, and other shell expressions can prevent a match. Use `--message`
+for these standalone calls. A matching Codex rule runs the invocation outside
+the sandbox. This rule covers the five named commands and their arguments,
+including the ability to read pending message text. It does not authorize a
+shell, an interpreter, another executable, or Agent Notify's automatic or
+administrative commands. Placing a global `--config` option before the subcommand
+does not match this rule. Keep the existing Codex sandbox and approval policy.
+
+Check the rule before use with `codex execpolicy check --rules PATH_TO_RULES
+-- /absolute/path/to/agent-notify send --help`. Remove the separate rules file
+to revoke this authorization, including before uninstalling or rolling back
+to a runtime that does not use the isolated interpreter. Claude uses its
+own normal tool permission policy.
+
+A cooperative delivery marked `failed` with “Request was not sent” stopped
+during HTTPS connection setup. For a sandbox denial check the command path and
+approval rule. For other connection failures check DNS, TLS, proxy configuration,
+and connectivity. A timeout, disconnect, or unreadable response after connection
+setup may leave delivery `unknown`. Check the device before resending.

@@ -224,7 +224,8 @@ COOP_BLOCK = (
     b"Use `schedule` for durable timed delivery of predetermined content, `scheduled` to "
     b"inspect pending jobs, `unschedule` to cancel, and `history` to inspect outcomes. "
     b"Scheduling neither starts an agent nor generates future information. In-session waits "
-    b"are not durable scheduling. Run `~/.local/bin/agent-notify <command> --help` for syntax.\n"
+    b"are not durable scheduling. In Codex, spell out the absolute executable path in a "
+    b"standalone shell command so its approval rule can match. Run `~/.local/bin/agent-notify <command> --help` for syntax.\n"
     + COOP_END + b"\n"
 )
 

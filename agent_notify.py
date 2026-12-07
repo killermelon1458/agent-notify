@@ -1,10 +1,12 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Agent lifecycle adapters, a Codex quota rollout consumer, and Pushover delivery."""
 import argparse
 from contextlib import closing, contextmanager
 import datetime as dt
+import errno
 import fcntl
 import hashlib
+from http.client import HTTPSConnection
 import json
 import os
 from pathlib import Path
@@ -20,7 +22,7 @@ from dataclasses import dataclass
 import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 AGENTS = ("codex", "claude")
@@ -312,12 +314,38 @@ class DeliveryRejected(ValueError):
     pass
 
 
-def push(config, title, message):
+class DeliveryConnectionFailed(OSError):
+    """Connection setup failed before the notification POST was written."""
+
+
+class CooperativeConnection(HTTPSConnection):
+    def connect(self):
+        try:
+            super().connect()
+        except OSError as error:
+            raise DeliveryConnectionFailed(error.errno, "HTTPS connection setup failed") from error
+
+
+class CooperativeHTTPSHandler(HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(CooperativeConnection, request, context=self._context)
+
+
+class NoDeliveryRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        # Keep delivery on the configured provider endpoint. A failed reconnect
+        # after a redirect would otherwise obscure an earlier transmission.
+        return None
+
+
+def push(config, title, message, *, cooperative=False):
     credentials = config["pushover"]
     data = urlencode(dict(token=credentials["token"], user=credentials["user"],
                           title=title, message=message)).encode()
     request = Request("https://api.pushover.net/1/messages.json", data=data, method="POST")
-    with urlopen(request, timeout=5) as response:
+    open_request = (build_opener(CooperativeHTTPSHandler(), NoDeliveryRedirect()).open
+                    if cooperative else urlopen)
+    with open_request(request, timeout=5) as response:
         if json.load(response).get("status") != 1:
             raise DeliveryRejected("Pushover rejected the message")
 
@@ -684,14 +712,23 @@ def cooperative_attempt(path, title, message):
     if cooperative_contains_key(config, title, message):
         return "failed", "Remove Pushover credentials from the notification content"
     try:
-        push(config, REQUESTED + title, message)
+        push(config, REQUESTED + title, message, cooperative=True)
     except HTTPError as error:
         if 400 <= error.code < 500:
             return "failed", f"Pushover rejected the request (HTTP {error.code}); check keys and account limits"
         return "unknown", f"Pushover returned HTTP {error.code}; check the device before resending"
     except DeliveryRejected:
         return "failed", "Pushover rejected the notification; check credentials and account limits"
-    except (OSError, ValueError, AttributeError):
+    except OSError as error:
+        reason = error.reason if isinstance(error, URLError) else error
+        if isinstance(reason, DeliveryConnectionFailed):
+            if reason.errno in (errno.EPERM, errno.EACCES):
+                return "failed", ("Request was not sent: network access was denied. In Codex, "
+                                  "use the absolute installed command and check the Agent Notify approval rule")
+            return "failed", ("Request was not sent: HTTPS connection setup failed. "
+                              "Check DNS, connectivity, proxy or TLS settings")
+        return "unknown", "Delivery could not be confirmed; check connectivity and the device before resending"
+    except (ValueError, AttributeError):
         return "unknown", "Delivery could not be confirmed; check connectivity and the device before resending"
     return "accepted", "Pushover accepted the notification"
 
