@@ -93,3 +93,119 @@ For missing Codex alerts, check the Stop hook and its trust in `/hooks`. For Cod
 Claude can omit its completion marker or emit it prematurely. Other Claude Stop hooks can continue a turn after Agent Notify observes it. Codex Stop describes the application's handoff, which can occur before an assignment is fully finished. For a local rollout, the resolver waits up to two minutes for the terminal record after Stop and skips delivery if the record is still missing. This prevents an early completion alert when another Stop hook continues the turn and a later request hits quota. Managed, plugin, IDE, cloud, and non-interactive execution modes may have different rules or schemas. A Codex session using a different history backend without supported JSONL records is outside watcher coverage. Watcher startup skips pre-install events and recovers at most five minutes of downtime. Agent UI reset strings may use the host's local time when no zone is supplied. Ambiguous Claude API errors without positive quota evidence are suppressed. The watcher needs to be running for prompt delivery of quota failures that do not invoke Stop.
 
 Agent documentation: [Codex hooks](https://developers.openai.com/codex/hooks), [Codex error protocol](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/error.rs), [Claude Code hooks](https://code.claude.com/docs/en/hooks).
+
+## Cooperative notifications
+
+A cooperative notification is an explicit send requested by the user. It can
+happen immediately, at a milestone while an agent keeps working, or at a
+scheduled time. Titles start with `[Requested] `. Repeated explicit sends are
+separate deliveries. Automatic hook filters, settings, and deduplication are
+independent.
+
+### Commands and examples
+
+Use `~/.local/bin/agent-notify` if the binary is outside your PATH. The public
+commands accept `--help`.
+
+```sh
+agent-notify send --title 'Build' --message 'The build passed. Tests are still running.'
+printf '%s\n' 'Remember to check the backup.' |
+  agent-notify schedule --in 15m --title 'Backup'
+agent-notify schedule --at '2027-01-05T09:30:00-06:00' --title 'Reminder' --message 'Check the report.'
+agent-notify scheduled
+agent-notify unschedule JOB_ID
+agent-notify history --limit 20
+```
+
+`send` and `schedule` take a required `--title` and an optional `--message`.
+Omit `--message` to read UTF-8 from stdin. The CLI removes one trailing LF
+or CRLF from stdin. It rejects blank content, NULs, and values over 238 title
+or 1,024 message Unicode characters. The prefix fits within Pushover's
+250-character title limit. It does not truncate. Prefer stdin for a private body,
+since command arguments may be visible in process listings and shell history.
+Never include credentials in a title or body. Do not use shell evaluation to
+construct messages.
+
+`send` exits zero only after Pushover returns success and prints an attempt ID.
+`schedule` prints one stable job ID after persisting the job. `scheduled` returns
+JSON with pending IDs, due times, titles and bodies. `unschedule` accepts the
+full ID and can cancel until the worker claims it. `history` returns JSON for
+immediate and scheduled attempts and cancellations, newest first, with
+`--limit` from 1 to 1,000 (default 50). Outcomes distinguish `accepted`,
+`failed`, `unknown`, `sending`, and `cancelled`. Acceptance is the provider's
+acknowledgment, not verification that a device displayed the message.
+
+### Installation and agent discovery
+
+```sh
+./install.sh update
+./install.sh scheduler-install
+systemctl --user status agent-notify-scheduled.timer
+loginctl show-user "$USER" -p Linger
+```
+
+For a new installation run `./install.sh install` before
+`scheduler-install`. Timer setup is separate and optional. `send` works
+without it. Run the scheduler installer again after changing XDG paths or to
+refresh its unit definitions. For delivery before login and after logout,
+the user manager must run with lingering enabled. Obtain authorization to run
+`loginctl enable-linger "$USER"` if required by the machine's policy.
+
+The installer adds the same short instructions to each selected agent's
+effective global file. When Claude's global `CLAUDE.md` has a leading
+`@...` import of Codex's effective instructions and both are selected, it
+manages a single shared block. Open fresh agent sessions to pick up the block.
+Agents can discover the CLI through these instructions and read command help.
+A separate skill or MCP server adds another discovery surface for this small
+interface, so neither is required.
+
+For “notify me when the build finishes,” the agent waits for or observes the
+build, invokes `send`, then continues the remaining work. For “send this
+reminder tomorrow,” it queues the predetermined text. The timer cannot perform
+future agent work, gather future facts, or monitor conditions.
+
+### Scheduling, persistence, and failures
+
+Use `--in 30s`, `--in 15m`, `--in 2h`, or `--in 1d` for elapsed time
+(`1d` is 24 hours). Use `--at YYYY-MM-DDTHH:MM[:SS]Z` or an explicit
+offset such as `-06:00` for wall-clock time. The offset selects the occurrence
+during a daylight-saving overlap. Convert the intended local time using the
+offset in effect on that date. Times are stored and displayed in UTC, and jobs
+can be scheduled up to 366 days ahead.
+
+A persistent systemd user calendar timer checks at each UTC minute boundary,
+with a one-second accuracy window. Under normal load, expect delivery on the
+next minute tick after the due time, plus network latency. The worker processes
+up to 20 jobs per tick. It loads the installed default private configuration at
+delivery time. Scheduling uses the same XDG configuration and state paths used
+to install the timer. `send` also accepts the global `--config PATH` option.
+Pending jobs survive agent exit, terminal closure, SSH logout, and an ordinary
+reboot. Overdue jobs are picked up on the next available timer run, including
+after downtime. The timer does not wake a sleeping machine.
+
+The worker makes one provider attempt per claimed job. Failed or ambiguous
+attempts are recorded and are not automatically retried. After interruption,
+the next worker marks the interrupted attempt unknown. Check the device before
+resending an unknown delivery. Inspect `history`, `agent-notify doctor`,
+and `journalctl --user -u agent-notify-scheduled.service` to diagnose problems.
+The worker processes messages as data, without a shell or model invocation.
+Pending content is stored in a private SQLite database under
+`$XDG_STATE_HOME/agent-notify/cooperative` (default `~/.local/state`).
+Completed and cancelled history retains metadata and outcomes without message
+content. Provider credentials are never written to the queue or service unit.
+
+### Removal and rollback
+
+`./install.sh scheduler-remove` disables the timer and removes its managed
+units while retaining queued jobs and history. Re-enabling the timer can send
+retained overdue jobs. Cancel unwanted jobs first. An already claimed job
+may still finish. `./install.sh uninstall` removes the instructions for the
+selected agent integrations. If the scheduler is installed, the runtime
+stays available until the timer is removed and uninstall is run again.
+
+To roll back the cooperative upgrade only, remove its scheduler first, then
+restore the runtime, installation metadata, and global instruction file changes
+from the upgrade's private snapshot. Preserve any later unrelated edits and
+the cooperative queue, credentials, and automatic event database. Reload and
+restart the existing automatic watcher after restoring its runtime, then
+open fresh agent sessions. If Codex requests a new trust review, use `/hooks`.

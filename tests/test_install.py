@@ -75,7 +75,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(settings.read_bytes(), initial)
         self.run_installer(agents=["codex"])
         self.assertEqual(self.state()["agents"], ["claude", "codex"])
-        self.assertEqual(instructions.read_bytes(), original)
+        self.assertEqual(instructions.read_bytes(), install.COOP_BLOCK + original)
         installed_hooks = hooks_path.read_bytes()
         self.assertEqual(json.loads(installed_hooks)["hooks"]["Stop"][0],
                          existing["hooks"]["Stop"][0])
@@ -104,6 +104,51 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(deployed.exists())
         self.assertTrue(config.is_file())
         self.run_installer("uninstall")
+
+    def test_cooperative_shared_import_and_independent_removal(self):
+        codex = self.codex / "AGENTS.md"
+        claude = self.claude / "CLAUDE.md"
+        # Use paths without spaces for the unquoted Claude import syntax.
+        shared = self.root / "shared"
+        shared.mkdir()
+        with patch.dict(os.environ, {"CODEX_HOME": str(shared)}):
+            codex = shared / "AGENTS.md"
+            codex.write_bytes(b"original")
+            imported = b"@../shared/AGENTS.md\nClaude guidance\n"
+            claude.write_bytes(imported)
+            self.run_installer()
+            self.assertEqual(codex.read_bytes(), install.COOP_BLOCK + b"original")
+            self.assertEqual(claude.read_bytes(), imported)
+            self.run_installer("update")
+            self.assertEqual(codex.read_bytes().count(install.COOP_START), 1)
+            self.run_installer("uninstall", agents=["codex"])
+            self.assertEqual(codex.read_bytes(), b"original")
+            self.assertEqual(claude.read_bytes(), install.COOP_BLOCK + imported)
+            self.run_installer("uninstall")
+            self.assertEqual(claude.read_bytes(), imported)
+
+    def test_scheduler_install_and_remove_independently(self):
+        self.run_installer(agents=["claude"])
+        with patch.object(install.subprocess, "run") as run:
+            self.run_installer("scheduler-install")
+            self.run_installer("scheduler-install")
+            unit_dir = self.root / "config home/systemd/user"
+            timer = unit_dir / notify.SCHEDULER
+            service = unit_dir / install.SCHEDULER_SERVICE
+            self.assertIn("Persistent=true", timer.read_text())
+            self.assertIn("WantedBy=timers.target", timer.read_text())
+            self.assertIn("deliver-due", service.read_text())
+            self.assertIn("XDG_STATE_HOME=", service.read_text())
+            self.assertIn("UMask=0077", service.read_text())
+            self.run_installer("uninstall")
+            self.assertTrue((self.bindir / "agent-notify").is_file())
+            self.run_installer("scheduler-remove")
+            self.assertFalse(timer.exists())
+            self.assertFalse(service.exists())
+            self.assertIn(["systemctl", "--user", "disable", "--now", notify.SCHEDULER],
+                          [c.args[0] for c in run.call_args_list])
+            self.run_installer("uninstall")
+            self.assertFalse((self.bindir / "agent-notify").exists())
 
     def test_existing_json_without_hooks_is_restored(self):
         settings = self.claude / "settings.json"

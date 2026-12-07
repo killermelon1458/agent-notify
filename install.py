@@ -15,7 +15,7 @@ import tempfile
 import time
 import tomllib
 
-from agent_notify import AGENTS, config_path, load_config, state_path, xdg
+from agent_notify import AGENTS, SCHEDULER, config_path, load_config, state_path, xdg
 
 SOURCE = Path(__file__).resolve().parent
 UNIT = "agent-notify-codex.service"
@@ -214,6 +214,75 @@ def remove_instructions(path, tx, originally_present):
             tx.write(path, after)
 
 
+COOP_START = b"<!-- agent-notify:cooperative:begin -->"
+COOP_END = b"<!-- agent-notify:cooperative:end -->"
+COOP_BLOCK = (
+    COOP_START + b"\n"
+    b"Agent Notify is available at `~/.local/bin/agent-notify`. When the user explicitly "
+    b"requests a notification, use `send` immediately or when you observe their milestone, "
+    b"then continue the assignment as requested. Do not send unsolicited progress alerts. "
+    b"Use `schedule` for durable timed delivery of predetermined content, `scheduled` to "
+    b"inspect pending jobs, `unschedule` to cancel, and `history` to inspect outcomes. "
+    b"Scheduling neither starts an agent nor generates future information. In-session waits "
+    b"are not durable scheduling. Run `~/.local/bin/agent-notify <command> --help` for syntax.\n"
+    + COOP_END + b"\n"
+)
+
+
+def claude_imports(claude, codex):
+    if not claude.is_file():
+        return False
+    # Recognize a simple top-level import. For other import layouts, install
+    # equivalent instructions directly rather than infer transitive imports.
+    for line in claude.read_text().splitlines():
+        if not line.strip():
+            continue
+        if re.fullmatch(r"@[^\s`]+", line):
+            target = Path(line[1:]).expanduser()
+            if (claude.parent / target).resolve() == codex.resolve():
+                return True
+        elif not line.startswith("@"):
+            break
+    return False
+
+
+def edit_cooperative_instructions(data, desired, paths, tx):
+    codex = paths["codex_home"] / "AGENTS.md"
+    override = codex.with_name("AGENTS.override.md")
+    # Codex falls back to AGENTS.md when the override has no content.
+    if override.is_file() and override.read_bytes().strip():
+        codex = override
+    claude = paths["claude"].with_name("CLAUDE.md")
+    wanted = set()
+    if "codex" in desired:
+        wanted.add(codex.resolve())
+    if "claude" in desired and ("codex" not in desired or not claude_imports(claude, codex)):
+        wanted.add(claude.resolve())
+    previous = {Path(path): existed for path, existed in data.get("cooperative_instructions", {}).items()}
+    ownership = {}
+    pattern = re.compile(rb"(?m)^" + re.escape(COOP_START) + rb"\n.*?^"
+                         + re.escape(COOP_END) + rb"\n", re.S)
+    for path in sorted(wanted | previous.keys()):
+        before = path.read_bytes() if path.is_file() else b""
+        plain, count = pattern.subn(b"", before)
+        if before.count(COOP_START) != count or before.count(COOP_END) != count:
+            raise ValueError(f"Malformed Agent Notify cooperative block in {path}")
+        existed = previous.get(path, path.is_file())
+        after = plain
+        if path in wanted:
+            after = COOP_BLOCK + plain
+            ownership[str(path)] = existed
+        if after != before:
+            if after or existed:
+                tx.write(path, after)
+            else:
+                tx.remove(path)
+    if ownership:
+        data["cooperative_instructions"] = ownership
+    else:
+        data.pop("cooperative_instructions", None)
+
+
 def remove_codex_legacy(path, wrapper, tx):
     """Remove a standalone legacy Stop group only when other hook IDs stay put."""
     if not path.is_file():
@@ -329,6 +398,78 @@ def service_text(binary, config, state, home):
     ).encode()
 
 
+SCHEDULER_SERVICE = "agent-notify-scheduled.service"
+
+
+def scheduler_units(binary, config, state):
+    command = " ".join(unit_quote(value) for value in (
+        binary, "--config", config, "deliver-due",
+    ))
+    return {
+        SCHEDULER_SERVICE: (
+            "# Managed by agent-notify\n[Unit]\nDescription=Deliver due Agent Notify messages\n"
+            "\n[Service]\nType=oneshot\nUMask=0077\nTimeoutStartSec=180\n"
+            f"Environment={unit_quote('XDG_STATE_HOME=' + str(state.parent)).replace('$$', '$')}\n"
+            f"ExecStart=:{command}\n"
+        ).encode(),
+        SCHEDULER: (
+            "# Managed by agent-notify\n[Unit]\nDescription=Check for due Agent Notify messages\n"
+            "\n[Timer]\nOnCalendar=*-*-* *:*:00 UTC\nAccuracySec=1s\nPersistent=true\n"
+            "\n[Install]\nWantedBy=timers.target\n"
+        ).encode(),
+    }
+
+
+def maintain_scheduler(action, state):
+    installing = action == "scheduler-install"
+    binary = Path.home() / ".local/bin/agent-notify"
+    metadata = state / "scheduler-installation.json"
+    original = read_json(metadata)
+    if not installing and not original:
+        print("Agent Notify scheduler is not installed.")
+        return 0
+    if installing:
+        installation = read_json(state / "installation.json")
+        if not binary.is_file() or installation.get("runtime_digest") != checksum(binary.read_bytes()):
+            raise ValueError("Install or update the Agent Notify runtime first")
+    unit_dir = xdg("XDG_CONFIG_HOME", ".config") / "systemd/user"
+    definitions = scheduler_units(binary, config_path().resolve(), state)
+    for name in definitions:
+        path = unit_dir / name
+        if path.exists() and checksum(path.read_bytes()) != original.get(name):
+            raise ValueError(f"Scheduler unit was edited or is not managed by Agent Notify: {path}")
+    subprocess.run(["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL, check=True)
+    tx = Transaction(state)
+    try:
+        if installing:
+            for name, content in definitions.items():
+                tx.write(unit_dir / name, content, mode=0o644)
+            digests = {name: checksum(content) for name, content in definitions.items()}
+            tx.write(metadata, dump({"config": str(config_path().resolve()), **digests}))
+            systemctl("daemon-reload")
+            systemctl("enable", "--now", SCHEDULER)
+            systemctl("is-active", "--quiet", SCHEDULER)
+        else:
+            systemctl("disable", "--now", SCHEDULER)
+            # Let any already claimed request finish before removing the unit.
+            for name in definitions:
+                tx.remove(unit_dir / name)
+            tx.remove(metadata)
+            systemctl("daemon-reload")
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        if installing and not original:
+            subprocess.run(["systemctl", "--user", "disable", "--now", SCHEDULER], check=False)
+        tx.undo()
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        if original:
+            subprocess.run(["systemctl", "--user", "enable", "--now", SCHEDULER], check=False)
+        raise
+    print("Agent Notify scheduler " + ("enabled." if installing else "removed; queue and history retained."))
+    if tx.directory:
+        print("Backup snapshot:", tx.directory)
+    return 0
+
+
 def systemctl(*args):
     subprocess.run(["systemctl", "--user", *args], check=True)
 
@@ -338,6 +479,8 @@ def configure(args):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.action in ("scheduler-install", "scheduler-remove"):
+            return maintain_scheduler(args.action, state)
         return maintain(args, state)
 
 
@@ -363,7 +506,8 @@ def maintain(args, state):
     codex_hooks = paths["codex_home"] / "hooks.json"
     stop_command = data.get("codex_command", codex_command(binary, cfg))
     removing = args.action in ("uninstall", "rollback")
-    if args.action == "update" and not current:
+    scheduler_installed = (state / "scheduler-installation.json").is_file()
+    if args.action == "update" and not current and not scheduler_installed:
         raise ValueError("No integrations are installed. Run install first.")
     target = set(args.agents or (AGENTS if args.action == "install" else current))
     desired = current - target if removing else current | target
@@ -430,7 +574,8 @@ def maintain(args, state):
         if args.action == "rollback":
             restore_legacy(data["legacy"], tx)
             data["legacy"] = {}
-        if not desired:
+        edit_cooperative_instructions(data, desired, paths, tx)
+        if not desired and not scheduler_installed:
             tx.remove(binary)
             data.pop("runtime_digest", None)
         if "codex" not in desired:
@@ -471,7 +616,8 @@ def maintain(args, state):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("install", "update", "uninstall", "rollback"), nargs="?", default="install")
+    parser.add_argument("action", choices=("install", "update", "uninstall", "rollback",
+                                                  "scheduler-install", "scheduler-remove"), nargs="?", default="install")
     parser.add_argument("--agents", nargs="+", choices=AGENTS)
     service = parser.add_mutually_exclusive_group()
     service.add_argument("--no-systemd", action="store_true", default=None,

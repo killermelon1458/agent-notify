@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Agent lifecycle adapters, a Codex quota rollout consumer, and Pushover delivery."""
 import argparse
+from contextlib import closing, contextmanager
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -15,7 +17,8 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from urllib.error import URLError
+import uuid
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -68,7 +71,7 @@ def object_or_empty(value):
     return value if isinstance(value, dict) else {}
 
 
-def load_config(path, require_credentials=True):
+def load_config(path, require_credentials=True, *, validate_agents=True):
     with path.open(encoding="utf-8") as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -84,6 +87,8 @@ def load_config(path, require_credentials=True):
         for key in ("token", "user")
     ):
         raise ValueError("set both Pushover keys in the private configuration")
+    if not validate_agents:
+        return data
     settings = data.get("agents", {})
     if not isinstance(settings, dict) or settings.keys() - set(AGENTS):
         raise ValueError("agents must contain only codex and claude settings")
@@ -303,6 +308,10 @@ def notification(event, config):
     return title, "\n".join(fields)[:1024]
 
 
+class DeliveryRejected(ValueError):
+    pass
+
+
 def push(config, title, message):
     credentials = config["pushover"]
     data = urlencode(dict(token=credentials["token"], user=credentials["user"],
@@ -310,7 +319,7 @@ def push(config, title, message):
     request = Request("https://api.pushover.net/1/messages.json", data=data, method="POST")
     with urlopen(request, timeout=5) as response:
         if json.load(response).get("status") != 1:
-            raise ValueError("Pushover rejected the message")
+            raise DeliveryRejected("Pushover rejected the message")
 
 
 def quota_window(reset, now):
@@ -574,9 +583,238 @@ def resolve_codex_stop(payload, timeout=120.0):
     return event
 
 
+REQUESTED = "[Requested] "
+TITLE_LIMIT = 250 - len(REQUESTED)
+MESSAGE_LIMIT = 1024
+SCHEDULER = "agent-notify-scheduled.timer"
+COOPERATIVE_ACTIONS = ("send", "schedule", "scheduled", "unschedule", "history", "deliver-due")
+
+
+def cooperative_content(args):
+    title = args.title
+    message = args.message
+    if message is None:
+        message = sys.stdin.read(MESSAGE_LIMIT + 3).removesuffix("\n").removesuffix("\r")
+    for label, value, limit in (("Title", title, TITLE_LIMIT),
+                                ("Message", message, MESSAGE_LIMIT)):
+        if not value.strip() or "\x00" in value or len(value) > limit:
+            raise ValueError(f"{label} must contain 1–{limit} characters and no NUL")
+        try:
+            value.encode("utf-8")
+        except UnicodeError:
+            raise ValueError(f"{label} must be valid UTF-8") from None
+    return title, message
+
+
+def cooperative_due(args, now):
+    if args.delay is not None:
+        match = re.fullmatch(r"([1-9][0-9]{0,7})([smhd])", args.delay)
+        if not match:
+            raise ValueError("Use a relative delay such as 30s, 15m, 2h, or 1d")
+        due = now + int(match[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
+    else:
+        try:
+            due = dt.datetime.fromisoformat(args.at).timestamp() if re.fullmatch(
+                r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d)?(?:Z|[+-][01]\d:[0-5]\d)", args.at
+            ) else None
+        except (ValueError, OverflowError, OSError):
+            due = None
+        if due is None:
+            raise ValueError("Use an ISO 8601 time with a UTC offset or Z")
+    if due <= now:
+        raise ValueError("Scheduled time must be in the future")
+    if due - now > 366 * 86400:
+        raise ValueError("Schedule notifications at most 366 days ahead")
+    return due
+
+
+def scheduler_active():
+    try:
+        return subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", SCHEDULER],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def cooperative_root():
+    root = state_path() / "cooperative"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError("Cooperative state directory must be owned by you with mode 700")
+    return root
+
+
+@contextmanager
+def cooperative_db():
+    path = cooperative_root() / "jobs.sqlite"
+    if path.exists() or path.is_symlink():
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077):
+            raise ValueError("Cooperative database must be a private regular file owned by you")
+    with closing(sqlite3.connect(path, timeout=5)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA secure_delete=ON")
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
+                created REAL NOT NULL, due REAL NOT NULL, finished REAL,
+                title TEXT, message TEXT, detail TEXT)""")
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_due ON jobs(status, due)")
+        yield db
+
+
+def cooperative_attempt(path, title, message):
+    try:
+        config = load_config(path, validate_agents=False)
+    except (OSError, ValueError, RecursionError):
+        return "failed", "Check the private Pushover configuration, key format, and file mode (600)"
+    if any(key in title or key in message for key in config["pushover"].values()):
+        return "failed", "Remove Pushover credentials from the notification content"
+    try:
+        push(config, REQUESTED + title, message)
+    except HTTPError as error:
+        if 400 <= error.code < 500:
+            return "failed", f"Pushover rejected the request (HTTP {error.code}); check keys and account limits"
+        return "unknown", f"Pushover returned HTTP {error.code}; check the device before resending"
+    except DeliveryRejected:
+        return "failed", "Pushover rejected the notification; check credentials and account limits"
+    except (OSError, ValueError, AttributeError):
+        return "unknown", "Delivery could not be confirmed; check connectivity and the device before resending"
+    return "accepted", "Pushover accepted the notification"
+
+
+def cooperative_finish(db, job, status, detail):
+    with db:
+        db.execute("""UPDATE jobs SET status=?, detail=?, finished=?, title=NULL, message=NULL
+                      WHERE id=?""", (status, detail, time.time(), job))
+
+
+def deliver_due(db, path):
+    lock_path = cooperative_root() / "worker.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        with db:
+            db.execute("""UPDATE jobs SET status='unknown', finished=?, title=NULL, message=NULL,
+                          detail='Worker interrupted; check the device before resending'
+                          WHERE kind='scheduled' AND status='sending'""", (time.time(),))
+        for _ in range(20):
+            with db:
+                row = db.execute("""UPDATE jobs SET status='sending'
+                    WHERE id=(SELECT id FROM jobs WHERE status='pending' AND due<=?
+                              ORDER BY due, id LIMIT 1)
+                    RETURNING id, title, message""", (time.time(),)).fetchone()
+            if row is None:
+                return
+            cooperative_finish(db, row["id"], *cooperative_attempt(path, row["title"], row["message"]))
+
+
+def cooperative(args):
+    action = args.action
+    now = time.time()
+    if action in ("send", "schedule"):
+        title, message = cooperative_content(args)
+        due = cooperative_due(args, now) if action == "schedule" else now
+        if action == "schedule":
+            if args.config.resolve() != config_path().resolve():
+                raise ValueError("Scheduling uses the installed default Pushover configuration")
+            try:
+                scheduler = json.loads((state_path() / "scheduler-installation.json").read_text())
+            except (OSError, ValueError):
+                scheduler = {}
+            if object_or_empty(scheduler).get("config") != str(args.config.resolve()):
+                raise ValueError("Install the scheduler for these XDG paths with ./install.sh scheduler-install")
+            if not scheduler_active():
+                raise ValueError("Scheduled timer is inactive; run ./install.sh scheduler-install")
+            try:
+                config = load_config(args.config, validate_agents=False)
+            except (OSError, ValueError, RecursionError):
+                raise ValueError("Check the default private Pushover configuration and file mode") from None
+            if any(key in title or key in message for key in config["pushover"].values()):
+                raise ValueError("Remove Pushover credentials from the notification content")
+        job = uuid.uuid4().hex
+    with cooperative_db() as db:
+        if action == "send":
+            with db:
+                db.execute("""INSERT INTO jobs(id,kind,status,created,due,detail)
+                              VALUES (?, 'immediate', 'unknown', ?, ?, 'Attempt outcome unconfirmed')""",
+                           (job, now, now))
+            status, detail = cooperative_attempt(args.config, title, message)
+            try:
+                cooperative_finish(db, job, status, detail)
+            except sqlite3.Error:
+                print("agent-notify: could not update cooperative history", file=sys.stderr)
+            print(f"{detail} ({job})", file=sys.stdout if status == "accepted" else sys.stderr)
+            return 0 if status == "accepted" else 1
+        if action == "schedule":
+            with db:
+                db.execute("""INSERT INTO jobs(id,kind,status,created,due,title,message)
+                              VALUES (?, 'scheduled', 'pending', ?, ?, ?, ?)""",
+                           (job, now, due, title, message))
+            print(job)
+        elif action == "unschedule":
+            if not re.fullmatch(r"[a-f0-9]{32}", args.id):
+                raise ValueError("Supply the full job ID from agent-notify scheduled")
+            with db:
+                changed = db.execute("""UPDATE jobs SET status='cancelled', finished=?,
+                    title=NULL, message=NULL WHERE id=? AND status='pending'""",
+                                     (now, args.id)).rowcount
+            if not changed:
+                raise ValueError("Job was not found or has already been claimed or cancelled")
+            print(f"Cancelled {args.id}")
+        elif action == "deliver-due":
+            deliver_due(db, args.config)
+        else:
+            if action == "scheduled":
+                rows = db.execute("""SELECT id, due, title, message FROM jobs
+                                     WHERE status='pending' ORDER BY due, id""")
+            else:
+                rows = db.execute("""SELECT id, kind, status, created, due, finished, detail FROM jobs
+                                     WHERE status!='pending' ORDER BY created DESC LIMIT ?""",
+                                  (args.limit,))
+            result = []
+            for row in rows:
+                item = dict(row)
+                for key in ("created", "due", "finished"):
+                    if item.get(key) is not None:
+                        item[key] = dt.datetime.fromtimestamp(item[key], dt.timezone.utc).isoformat()
+                result.append(item)
+            print(json.dumps(result, indent=2))
+    return 0
+
+
+def cooperative_parsers(actions):
+    for name, help_text in (("send", "Send an explicitly requested notification"),
+                            ("schedule", "Schedule predetermined notification content")):
+        command = actions.add_parser(name, help=help_text, description=help_text)
+        command.add_argument("--title", required=True, help=f"Title, up to {TITLE_LIMIT} characters")
+        command.add_argument("--message", help=f"Body, up to {MESSAGE_LIMIT} characters (default: stdin)")
+        if name == "schedule":
+            when = command.add_mutually_exclusive_group(required=True)
+            when.add_argument("--in", dest="delay", help="Relative time, e.g. 15m or 2h")
+            when.add_argument("--at", help="ISO 8601 time including an offset or Z")
+    actions.add_parser("scheduled", help="List pending notifications as JSON")
+    actions.add_parser("unschedule", help="Cancel a pending notification").add_argument("id")
+    actions.add_parser("history", help="List cooperative outcomes as JSON").add_argument(
+        "--limit", type=int, choices=range(1, 1001), metavar="1..1000", default=50)
+    actions.add_parser("deliver-due", description="Internal entry point for the scheduler service")
+
+
 def doctor(path):
     load_config(path)
     print("Pushover configuration: private, valid key format")
+    if (state_path() / "scheduler-installation.json").is_file():
+        print("Cooperative scheduler:", "active" if scheduler_active() else "inactive")
+    else:
+        print("Cooperative scheduler: not installed")
     metadata = state_path() / "installation.json"
     if not metadata.is_file():
         print("Integration: no installation record")
@@ -631,7 +869,20 @@ def main():
         "--codex-home", type=Path,
         default=Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")),
     )
+    cooperative_parsers(actions)
     args = parser.parse_args()
+    if args.action in COOPERATIVE_ACTIONS:
+        try:
+            return cooperative(args)
+        except (json.JSONDecodeError, UnicodeError):
+            print("agent-notify: invalid configuration or UTF-8 input", file=sys.stderr)
+        except ValueError as error:
+            print(f"agent-notify: {error}", file=sys.stderr)
+        except (OSError, sqlite3.Error):
+            print("agent-notify: check cooperative state permissions and disk space", file=sys.stderr)
+        except KeyboardInterrupt:
+            return 130
+        return 1
     try:
         if args.action == "hook-claude":
             hook(args.config)
