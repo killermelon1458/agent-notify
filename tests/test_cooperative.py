@@ -25,7 +25,7 @@ class CooperativeTests(unittest.TestCase):
         self.config = notify.config_path()
         self.config.parent.mkdir(parents=True)
         self.config.write_text(json.dumps({
-            "pushover": {"token": "A" * 30, "user": "B" * 30},
+            "pushover": {"token": "A" * 30, "user": "B" * 30, "label": None},
             "agents": {"codex": {"completion": False}, "claude": {"usage_limit": False}},
         }))
         self.config.chmod(0o600)

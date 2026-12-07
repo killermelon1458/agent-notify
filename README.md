@@ -173,6 +173,7 @@ during a daylight-saving overlap. Convert the intended local time using the
 offset in effect on that date. Times are stored and displayed in UTC, and jobs
 can be scheduled up to 366 days ahead.
 
+Scheduling requires SQLite 3.35 or later through Python’s standard library.
 A persistent systemd user calendar timer checks at each UTC minute boundary,
 with a one-second accuracy window. Under normal load, expect delivery on the
 next minute tick after the due time, plus network latency. The worker processes

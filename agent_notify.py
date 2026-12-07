@@ -668,12 +668,20 @@ def cooperative_db():
         yield db
 
 
+def cooperative_contains_key(config, title, message):
+    for field in ("token", "user"):
+        key = config["pushover"][field]
+        if key in title or key in message:
+            return True
+    return False
+
+
 def cooperative_attempt(path, title, message):
     try:
         config = load_config(path, validate_agents=False)
     except (OSError, ValueError, RecursionError):
         return "failed", "Check the private Pushover configuration, key format, and file mode (600)"
-    if any(key in title or key in message for key in config["pushover"].values()):
+    if cooperative_contains_key(config, title, message):
         return "failed", "Remove Pushover credentials from the notification content"
     try:
         push(config, REQUESTED + title, message)
@@ -736,7 +744,7 @@ def cooperative(args):
                 config = load_config(args.config, validate_agents=False)
             except (OSError, ValueError, RecursionError):
                 raise ValueError("Check the default private Pushover configuration and file mode") from None
-            if any(key in title or key in message for key in config["pushover"].values()):
+            if cooperative_contains_key(config, title, message):
                 raise ValueError("Remove Pushover credentials from the notification content")
         job = uuid.uuid4().hex
     with cooperative_db() as db:
