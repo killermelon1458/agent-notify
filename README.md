@@ -251,8 +251,17 @@ does not match this rule. Keep the existing Codex sandbox and approval policy.
 Check the rule before use with `codex execpolicy check --rules PATH_TO_RULES
 -- /absolute/path/to/agent-notify send --help`. Remove the separate rules file
 to revoke this authorization, including before uninstalling or rolling back
-to a runtime that does not use the isolated interpreter. Claude uses its
-own normal tool permission policy.
+to a runtime that does not use the isolated interpreter.
+
+Claude uses its normal Bash permission policy. If manual prompts or headless
+execution block an otherwise working installation, add individual permission
+entries to the existing global `permissions.allow` list in `settings.json`.
+For example, `Bash(/home/YOUR_USER/.local/bin/agent-notify send *)` allows only
+the send subcommand for that spelling. Repeat for the other four cooperative
+subcommands you authorize. If Claude uses the literal `~/.local/bin/agent-notify`
+spelling, use that prefix for equivalent rules. Keep existing ask, deny, and
+sandbox policies. These rules grant tool approval and do not configure network
+access. Remove just the added entries to revoke them.
 
 A cooperative delivery marked `failed` with “Request was not sent” stopped
 during HTTPS connection setup. For a sandbox denial check the command path and
