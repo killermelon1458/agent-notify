@@ -405,7 +405,7 @@ inserted into argv.
 A short-lived worker runs each configured absolute executable directly with
 its fixed argv, from `/`, as the existing unprivileged user. Its environment
 contains only `PATH=/usr/bin:/bin`, the user's `HOME`, and `LANG=C.UTF-8`.
-Stdout and stderr are discarded. Use trusted executables and inspect results
+Stdout and stderr are discarded by default. Use trusted executables and inspect results
 with `agent-notify usage`. Each config path has one serial command worker and
 a separate serial Pushover worker. The configured timeout defaults to 30
 seconds and can be 1–300 seconds. The worker cleans up the command process
@@ -435,3 +435,67 @@ for a later reinstallation.
 
 Sources: [Codex App Server rate limits](https://developers.openai.com/codex/app-server#rate-limits-chatgpt)
 and [Claude status-line fields](https://code.claude.com/docs/en/statusline).
+
+### Command failure alerts
+
+Set these optional fields independently on any named entry in
+`usage.commands`. The threshold or blocking rule needs to select the command
+only. It does not need a `pushover` action for its command failures to alert.
+
+```json
+{
+  "usage": {
+    "commands": {
+      "save-usage": {
+        "argv": ["/home/YOUR_USER/bin/save-usage"],
+        "timeout_seconds": 15,
+        "notify_on_failure": true
+      },
+      "check-usage": {
+        "argv": ["/home/YOUR_USER/bin/check-usage", "--quiet"],
+        "timeout_seconds": 20,
+        "notify_on_failure": true,
+        "failure_output": "stderr",
+        "failure_output_limit": 300
+      }
+    },
+    "rules": [
+      {
+        "id": "check-weekly",
+        "agent": "codex",
+        "window": "weekly",
+        "remaining": [10],
+        "actions": ["save-usage", "check-usage"]
+      }
+    ]
+  }
+}
+```
+
+- `notify_on_failure` is a boolean and defaults to `false`.
+- `failure_output` is `none` (default), `stderr`, `stdout`, or `both`.
+- `failure_output_limit` is a shared output budget from 0 to 1,024 Unicode
+  characters and defaults to 512. Zero omits output. The 1,024-character
+  Pushover message limit can reduce this budget. The alert preserves the
+  action, event, agent, available usage details, failure reason, and elapsed
+  time before adding output. The included streams are labelled and omitted
+  output is marked as truncated.
+
+A nonzero exit, launch failure, timeout, or signal termination can alert.
+Success is silent. An interrupted worker can leave an execution marked
+`unknown`. This does not generate a failure alert because its actual
+outcome is uncertain. The alert is queued once per finished execution on the
+separate Pushover worker, independent of the event's other actions. A failed
+or uncertain Pushover attempt generates no further action or automatic retry.
+
+Only selected streams are captured. They are drained independently using fixed
+size buffers, so verbose commands do not accumulate an unbounded transcript.
+The command still receives the same minimal environment and normalized event.
+Agent Notify does not attach credentials, environment variables, or session
+records. It redacts exact occurrences of its configured Pushover keys from
+the alert. **A script can still print other secrets, environment values, or
+private files it reads itself.** Enable output inclusion only for scripts
+whose output you have reviewed. Approved output is stored in the private queue
+while its alert is pending and removed from the job on terminal delivery or
+interrupted-delivery recovery. This is not a guarantee of secure erasure from
+storage or backups.

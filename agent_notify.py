@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import signal
 import socket
 import sqlite3
@@ -19,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -890,7 +891,13 @@ def usage_settings(config):
             raise ValueError("Invalid usage command name or definition")
         argv = command.get("argv")
         timeout = command.get("timeout_seconds", 30)
-        if (command.keys() - {"argv", "timeout_seconds"} or not isinstance(argv, list)
+        output_limit = command.get("failure_output_limit", 512)
+        if (type(command.get("notify_on_failure", False)) is not bool
+                or command.get("failure_output", "none") not in ("none", "stderr", "stdout", "both")
+                or type(output_limit) is not int or not 0 <= output_limit <= MESSAGE_LIMIT):
+            raise ValueError("Invalid usage command failure notification options")
+        keys = {"argv", "timeout_seconds", "notify_on_failure", "failure_output", "failure_output_limit"}
+        if (command.keys() - keys or not isinstance(argv, list)
                 or not 1 <= len(argv) <= 64
                 or any(not isinstance(a, str) or "\0" in a or len(a) > 8192 for a in argv)
                 or not Path(argv[0]).is_absolute()
@@ -1012,6 +1019,7 @@ def usage_db(*, readonly=False):
     with closing(sqlite3.connect(target, uri=readonly, timeout=0.15)) as db:
         db.row_factory = sqlite3.Row
         if not readonly:
+            db.execute("PRAGMA secure_delete=ON")
             with db:
                 db.executescript("""
                     CREATE TABLE IF NOT EXISTS windows (
@@ -1158,9 +1166,10 @@ def collect_usage(path, observations=(), event=None, *, wake=False):
         return
 
 
-def kick_usage_workers(db, path):
+def kick_usage_workers(db, path, lanes=USAGE_ACTION_LANES):
+    USAGE_WORKERS[:] = [child for child in USAGE_WORKERS if child.poll() is None]
     profile = usage_profile(path)
-    for lane in USAGE_ACTION_LANES:
+    for lane in lanes:
         if db.execute("""SELECT 1 FROM actions WHERE profile=? AND lane=?
                         AND status IN ('pending','running') LIMIT 1""", (profile, lane)).fetchone() is None:
             continue
@@ -1181,29 +1190,213 @@ def kick_usage_workers(db, path):
             USAGE_WORKERS.append(child)
 
 
+@dataclass
+class CapturedCommandStream:
+    capacity: int
+    data: bytearray = field(default_factory=bytearray)
+    truncated: bool = False
+
+    def add(self, chunk):
+        room = self.capacity - len(self.data)
+        self.data.extend(chunk[:room])
+        self.truncated |= len(chunk) > room
+
+
+@dataclass(frozen=True)
+class UsageCommandResult:
+    status: str
+    exit_code: int | None
+    duration: float
+    output: dict[str, CapturedCommandStream] = field(default_factory=dict)
+
+
+def failure_streams(command):
+    selection = command.get("failure_output", "none")
+    if not command.get("notify_on_failure") or not command.get("failure_output_limit", 512):
+        return ()
+    return ("stdout", "stderr") if selection == "both" else (selection,) if selection != "none" else ()
+
+
+def kill_command_group(child):
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def service_command_pipes(child, data, captures, deadline):
+    """Drain selected streams without retaining unlimited bytes or waiting on stdin."""
+    with selectors.DefaultSelector() as monitor:
+        os.set_blocking(child.stdin.fileno(), False)
+        monitor.register(child.stdin, selectors.EVENT_WRITE, "stdin")
+        for stream in captures:
+            pipe = getattr(child, stream)
+            os.set_blocking(pipe.fileno(), False)
+            monitor.register(pipe, selectors.EVENT_READ, stream)
+        offset = 0
+        while child.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            for key, _ in monitor.select(min(0.1, remaining)):
+                pipe, stream = key.fileobj, key.data
+                try:
+                    if stream == "stdin":
+                        try:
+                            offset += os.write(pipe.fileno(), data[offset:offset + 4096])
+                        except BrokenPipeError:
+                            offset = len(data)
+                        finished = offset == len(data)
+                    else:
+                        chunk = os.read(pipe.fileno(), 16384)
+                        captures[stream].add(chunk)
+                        finished = not chunk
+                except BlockingIOError:
+                    continue
+                if finished:
+                    monitor.unregister(pipe)
+                    pipe.close()
+        return True
+
+
+def drain_command_tail(captures, child):
+    # After killing the group, read any bytes still in the buffers. A process
+    # that escaped the group cannot keep this final drain running indefinitely.
+    for stream, capture in captures.items():
+        pipe = getattr(child, stream)
+        if pipe.closed:
+            continue
+        os.set_blocking(pipe.fileno(), False)
+        for _ in range(64):
+            try:
+                chunk = os.read(pipe.fileno(), 16384)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            capture.add(chunk)
+        else:
+            capture.truncated = True
+
+
 def execute_usage_command(command, metadata):
-    argv = command["argv"]
+    started = time.monotonic()
     env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LANG": "C.UTF-8"}
+    # Keep extra bytes for UTF-8 and credential redaction at the output boundary.
+    capacity = 4 * command.get("failure_output_limit", 512) + 128
+    captures = {stream: CapturedCommandStream(capacity) for stream in failure_streams(command)}
     try:
-        child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, cwd="/", env=env,
-                                 start_new_session=True)
+        child = subprocess.Popen(
+            command["argv"], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE if "stdout" in captures else subprocess.DEVNULL,
+            stderr=subprocess.PIPE if "stderr" in captures else subprocess.DEVNULL,
+            cwd="/", env=env, start_new_session=True, bufsize=0,
+        )
     except (OSError, ValueError):
-        return "launch_failed", None
+        return UsageCommandResult("launch_failed", None, time.monotonic() - started)
     try:
-        try:
-            child.communicate((json.dumps(metadata) + "\n").encode(),
-                              timeout=command.get("timeout_seconds", 30))
-            return ("completed" if child.returncode == 0 else "failed"), child.returncode
-        except subprocess.TimeoutExpired:
-            return "timeout", None
+        data = (json.dumps(metadata) + "\n").encode()
+        ended = service_command_pipes(child, data, captures,
+                                      started + command.get("timeout_seconds", 30))
+        code = child.returncode if ended else None
     finally:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        kill_command_group(child)
         child.wait()
-        child.stdin.close()
+        try:
+            drain_command_tail(captures, child)
+        finally:
+            for pipe in (child.stdin, child.stdout, child.stderr):
+                if pipe is not None:
+                    pipe.close()
+    status = ("timeout" if not ended else "completed" if code == 0 else
+              "terminated" if code < 0 else "failed")
+    return UsageCommandResult(status, code, time.monotonic() - started, captures)
+
+
+def failure_reason(result):
+    if result.status == "failed":
+        return f"Exit status {result.exit_code}"
+    if result.status == "terminated":
+        number = -result.exit_code
+        try:
+            return f"Terminated by {signal.Signals(number).name} (signal {number})"
+        except ValueError:
+            return f"Terminated by signal {number}"
+    if result.status == "timeout":
+        return "Execution timed out"
+    return "Could not launch the configured executable"
+
+
+def failure_alert_message(name, event, result, command, config):
+    if not command.get("notify_on_failure") or result.status == "completed":
+        return None
+    kind = {"usage_threshold": "Usage threshold reached", "usage_limit": "Blocking usage limit"}
+    parts = [f"Action: {name}", f"Event: {kind[event['type']]} ({NAMES[event['agent']]})"]
+    if event.get("window") and event.get("remaining_percent") is not None:
+        parts.append(f"Window: {event['window']} · {event['remaining_percent']:g}% remaining")
+    parts += [f"Result: {failure_reason(result)}", f"Duration: {result.duration:.2f}s"]
+    message = "\n".join(parts)
+    output = []
+    truncated = False
+    credentials = object_or_empty(config.get("pushover"))
+    secrets = [credentials.get(key) for key in ("token", "user")]
+
+    def redact(text):
+        for secret in secrets:
+            if isinstance(secret, str) and secret:
+                text = text.replace(secret, "[redacted]")
+        return text
+
+    message = redact(message)
+    for stream, capture in result.output.items():
+        text = ANSI.sub("", capture.data.decode("utf-8", errors="replace"))
+        text = redact("".join(c for c in text if c.isprintable() or c in "\n\t").strip())
+        if text:
+            output.append((stream, text))
+        truncated |= capture.truncated
+    if not output and not truncated:
+        return message
+    marker = "\n[Command output truncated]"
+    overhead = sum(len(stream) + 3 for stream, _ in output)  # two newlines and a colon
+    budget = min(command.get("failure_output_limit", 512),
+                 MESSAGE_LIMIT - len(message) - overhead)
+    if truncated or sum(len(text) for _, text in output) > budget:
+        truncated = True
+        budget = min(budget, MESSAGE_LIMIT - len(message) - overhead - len(marker))
+    # Give both streams a share, then use any spare room on the longer stream.
+    lengths = [min(len(text), max(0, budget // len(output))) for _, text in output]
+    spare = max(0, budget - sum(lengths))
+    for index, (stream, text) in enumerate(output):
+        extra = min(spare, len(text) - lengths[index])
+        spare -= extra
+        message += f"\n{stream}:\n{text[:lengths[index] + extra]}"
+    return message + (marker if truncated else "")
+
+
+def finish_usage_action(db, row, status, code, failure):
+    """Finalize once and atomically enqueue any independent failure alert."""
+    now = time.time()
+    with db:
+        changed = db.execute("""UPDATE actions SET status=?,finished=?,exit_code=?
+                             WHERE id=? AND status='running'""",
+                             (status, now, code, row["id"])).rowcount
+        if changed and row["lane"] == "pushover":
+            clear_failure_text(db, row)
+        if changed and failure is not None:
+            db.execute("""INSERT INTO actions(profile,version,name,lane,event,queued)
+                          VALUES(?,?,?,'pushover',?,?)""",
+                       (row["profile"], row["version"], row["name"],
+                        json.dumps({"type": "command_failure", "execution_id": row["id"],
+                                    "message": failure}), now))
+            return True
+    return False
+
+
+def clear_failure_text(db, row):
+    event = json.loads(row["event"])
+    if event.get("type") == "command_failure" and "message" in event:
+        del event["message"]
+        db.execute("UPDATE actions SET event=? WHERE id=?", (json.dumps(event), row["id"]))
 
 
 def run_usage_worker(path, lane, fd):
@@ -1213,9 +1406,12 @@ def run_usage_worker(path, lane, fd):
     with os.fdopen(fd, "rb"), usage_db() as db:
         profile = usage_profile(path)
         with db:
-            db.execute("""UPDATE actions SET status='unknown',finished=?
-                         WHERE profile=? AND lane=? AND status='running'""",
-                       (time.time(), profile, lane))
+            interrupted = db.execute("""UPDATE actions SET status='unknown',finished=?
+                             WHERE profile=? AND lane=? AND status='running' RETURNING id,event""",
+                                    (time.time(), profile, lane)).fetchall()
+            if lane == "pushover":
+                for row in interrupted:
+                    clear_failure_text(db, row)
         while True:
             with db:
                 row = db.execute("""UPDATE actions SET status='running',started=?
@@ -1224,10 +1420,13 @@ def run_usage_worker(path, lane, fd):
                               RETURNING *""", (time.time(), profile, lane)).fetchone()
             if row is None:
                 return
-            status, code = run_usage_action(path, row)
-            with db:
-                db.execute("UPDATE actions SET status=?,finished=?,exit_code=? WHERE id=?",
-                           (status, time.time(), code, row["id"]))
+            status, code, failure = run_usage_action(path, row)
+            if finish_usage_action(db, row, status, code, failure):
+                try:
+                    kick_usage_workers(db, path, ("pushover",))
+                except (OSError, sqlite3.Error):
+                    # The alert is durable and the next collection can wake its lane.
+                    pass
 
 
 def run_usage_action(path, row):
@@ -1235,10 +1434,16 @@ def run_usage_action(path, row):
         config = load_config(path, row["lane"] == "pushover", validate_agents=False)
         settings = usage_settings(config)
         if usage_digest(settings) != row["version"]:
-            return "config_changed", None
+            return "config_changed", None, None
         event = json.loads(row["event"])
         if row["lane"] == "command":
-            return execute_usage_command(settings["commands"][row["name"]], event)
+            command = settings["commands"][row["name"]]
+            result = execute_usage_command(command, event)
+            failure = failure_alert_message(row["name"], event, result, command, config)
+            return result.status, result.exit_code, failure
+        if event["type"] == "command_failure":
+            push(config, "Agent Notify · Command failed", event["message"])
+            return "accepted", None, None
         name = NAMES[event["agent"]]
         thresholds = sorted({n for match in event["matches"] for n in match["remaining"]}, reverse=True)
         reset = event["reset_at"]
@@ -1249,9 +1454,9 @@ def run_usage_action(path, row):
             message += "\nReset: " + dt.datetime.fromtimestamp(reset, dt.timezone.utc).isoformat()
         message += f"\nHost: {socket.gethostname()}"
         push(config, f"{name} · Usage threshold reached", message)
-        return "accepted", None
+        return "accepted", None, None
     except (OSError, ValueError, KeyError, AttributeError):
-        return "delivery_unconfirmed" if row["lane"] == "pushover" else "config_invalid", None
+        return "delivery_unconfirmed" if row["lane"] == "pushover" else "config_invalid", None, None
 
 
 def usage_report(path):

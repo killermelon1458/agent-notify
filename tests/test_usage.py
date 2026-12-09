@@ -146,13 +146,16 @@ class UsageTests(unittest.TestCase):
         arg = "$(touch should-not-exist); ||"
         command = {"argv": ["/usr/bin/python3", str(script), str(output), arg], "timeout_seconds": 1}
         with patch.dict(os.environ, {"SECRET_TEST": "confidential"}):
-            self.assertEqual(notify.execute_usage_command(command, {"remaining_percent": 2}),
-                             ("completed", 0))
+            result = notify.execute_usage_command(command, {"remaining_percent": 2})
+            self.assertEqual((result.status, result.exit_code), ("completed", 0))
         self.assertEqual(json.loads(output.read_text()), [arg, None, "/", {"remaining_percent": 2}])
-        self.assertEqual(notify.execute_usage_command({"argv": ["/missing"]}, {}), ("launch_failed", None))
-        self.assertEqual(notify.execute_usage_command({"argv": ["/usr/bin/false"]}, {}), ("failed", 1))
-        self.assertEqual(notify.execute_usage_command({"argv": ["/usr/bin/sleep", "30"],
-                                                      "timeout_seconds": 1}, {}), ("timeout", None))
+        for command, expected in (
+            ({"argv": ["/missing"]}, ("launch_failed", None)),
+            ({"argv": ["/usr/bin/false"]}, ("failed", 1)),
+            ({"argv": ["/usr/bin/sleep", "30"], "timeout_seconds": 1}, ("timeout", None)),
+        ):
+            result = notify.execute_usage_command(command, {})
+            self.assertEqual((result.status, result.exit_code), expected)
 
     def test_detached_worker_and_read_only_diagnostics(self):
         out = self.temp / "worker-output"
@@ -189,10 +192,10 @@ class UsageTests(unittest.TestCase):
         with notify.usage_db() as db:
             row = db.execute("SELECT * FROM actions").fetchone()
         with patch.object(notify, "push") as push:
-            self.assertEqual(notify.run_usage_action(self.cfg, row), ("accepted", None))
+            self.assertEqual(notify.run_usage_action(self.cfg, row), ("accepted", None, None))
             self.assertIn("9% remaining", push.call_args.args[2])
             self.set_config({})
-            self.assertEqual(notify.run_usage_action(self.cfg, row), ("config_changed", None))
+            self.assertEqual(notify.run_usage_action(self.cfg, row), ("config_changed", None, None))
             push.assert_called_once()
 
     def test_configuration_validation(self):
