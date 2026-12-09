@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import re
+import queue
+import shutil
 import selectors
 import signal
 import socket
@@ -19,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 import uuid
@@ -496,8 +499,13 @@ def watch(codex_home, path):
     observations = []
     watcher = Rollouts(codex_home / "sessions", max(floor, time.time() - 300),
                        lambda event: guarded_dispatch(event, path), observations)
+    active = ActiveAllowance(path, codex_home)
     while True:
         watcher.poll()
+        settings = active_settings(path)
+        if not settings.get("passive", True):
+            observations.clear()
+        observations.extend(active.poll(settings))
         observations.sort(key=lambda obs: obs.observed_at)
         collect_usage(path, observations, wake=True)
         observations.clear()
@@ -865,6 +873,10 @@ def cooperative_parsers(actions):
 # Usage observations and actions are kept separate from automatic delivery's
 # existing event identities, cooperative jobs, and Pushover history.
 USAGE_AGE = 600
+# A fixed slack band around the first reported deadline. Codex emits integer
+# seconds and the reproduced disagreement was one second. Five seconds covers
+# adjacent quantization and small source skew without tracking a moving target.
+RESET_SLACK = 5
 USAGE_WINDOWS = {300: "five_hour", 10080: "weekly"}
 USAGE_ACTION_LANES = ("command", "pushover")
 USAGE_WORKERS = []
@@ -881,8 +893,17 @@ def usage_digest(*parts):
 def usage_settings(config):
     """Validate optional settings separately to keep existing features isolated."""
     usage = config.get("usage", {})
-    if not isinstance(usage, dict) or usage.keys() - {"rules", "blocking", "commands", "claude_pool"}:
+    if not isinstance(usage, dict) or usage.keys() - {"rules", "blocking", "commands", "claude_pool", "passive", "active"}:
         raise ValueError("Invalid usage configuration")
+    active = usage.get("active", {})
+    if (type(usage.get("passive", True)) is not bool or not isinstance(active, dict)
+            or active.keys() - {"mode", "interval_seconds", "codex_path"}
+            or active.get("mode", "off") not in ("off", "when_rules", "always")
+            or type(active.get("interval_seconds", 120)) is not int
+            or not 60 <= active.get("interval_seconds", 120) <= 3600
+            or ("codex_path" in active and (not isinstance(active["codex_path"], str)
+                or not Path(active["codex_path"]).is_absolute() or "\0" in active["codex_path"]))):
+        raise ValueError("Invalid passive or active allowance settings")
     commands = usage.get("commands", {})
     if not isinstance(commands, dict):
         raise ValueError("Usage commands must be an object")
@@ -949,20 +970,24 @@ class UsageObservation:
     reset_at: int | None
     observed_at: float
     source: str
+    verified_pool: bool = True
 
     def metadata(self):
         result = vars(self).copy()
+        del result["verified_pool"]
         result["remaining_percent"] = (None if self.used_percent is None else
                                        round(100 - self.used_percent, 6))
         return result
 
 
-def usage_observation(agent, pool, bucket, slot, minutes, used, reset, stamp, source):
+def usage_observation(agent, pool, bucket, slot, minutes, used, reset, stamp, source,
+                      *, verified_pool=True):
     minutes = minutes if type(minutes) is int and 0 < minutes <= 5256000 else None
     window = USAGE_WINDOWS.get(minutes, f"minutes:{minutes}" if minutes else f"unknown:{slot}")
     used = float(used) if type(used) in (int, float) and 0 <= used <= 100 else None
     reset = reset if type(reset) is int and 0 < reset <= 253402300799 else None
-    return UsageObservation(agent, pool, usage_id(bucket), window, minutes, used, reset, stamp, source)
+    return UsageObservation(agent, pool, usage_id(bucket), window, minutes, used, reset, stamp,
+                            source, verified_pool)
 
 
 def codex_usage_main(meta):
@@ -985,7 +1010,8 @@ def codex_usage(meta, record):
         if data:
             yield usage_observation("codex", pool, rate.get("limit_id"), slot,
                                     data.get("window_minutes"), data.get("used_percent"),
-                                    data.get("resets_at"), stamp, "codex_rollout")
+                                    data.get("resets_at"), stamp, "codex_rollout",
+                                    verified_pool=bool(account and user))
 
 
 def claude_usage(payload, pool, stamp):
@@ -1027,6 +1053,11 @@ def usage_db(*, readonly=False):
                         period INTEGER NOT NULL, reset INTEGER);
                     CREATE TABLE IF NOT EXISTS resets (
                         scope TEXT, reset INTEGER, PRIMARY KEY(scope,reset));
+                    CREATE TABLE IF NOT EXISTS active_reads (
+                        id INTEGER PRIMARY KEY, profile TEXT NOT NULL, finished REAL NOT NULL, error TEXT);
+                    CREATE TABLE IF NOT EXISTS reconciled (
+                        scope TEXT PRIMARY KEY, jitter INTEGER NOT NULL DEFAULT 0,
+                        dropped INTEGER NOT NULL DEFAULT 0);
                     CREATE TABLE IF NOT EXISTS fired (
                         scope TEXT, period INTEGER, rule TEXT, threshold INTEGER,
                         PRIMARY KEY(scope,period,rule,threshold));
@@ -1061,31 +1092,96 @@ def usage_matches(rule, agent):
     return rule.get("agent", "any") in ("any", agent)
 
 
+def note_usage_drop(db, scope):
+    db.execute("UPDATE reconciled SET dropped=dropped+1 WHERE scope=?", (scope,))
+
+
+def migrate_usage_scope(db, scope, last):
+    if not db.execute("INSERT OR IGNORE INTO reconciled(scope) VALUES(?)", (scope,)).rowcount:
+        return
+    if not last or last["reset"] is None:
+        return
+    # The old schema kept reset seconds without their period numbers. A cluster
+    # around the currently stored deadline is evidence of a split. Preserve the
+    # union from the corresponding recent period suffix; do not rewrite jobs or
+    # replay any action. Exact provenance for older legacy periods is unavailable.
+    aliases = db.execute("SELECT COUNT(*) FROM resets WHERE scope=? AND reset BETWEEN ? AND ?",
+                         (scope, last["reset"] - RESET_SLACK, last["reset"] + RESET_SLACK)
+                         ).fetchone()[0]
+    if aliases > 1:
+        db.execute("""INSERT OR IGNORE INTO fired
+                     SELECT scope,?,rule,threshold FROM fired
+                     WHERE scope=? AND period>=? AND period<?""",
+                   (last["period"], scope, last["period"] - aliases + 1, last["period"]))
+
+
+def reconcile_usage_period(db, scope, last, observation):
+    period = last["period"] if last else 1
+    anchor = last["reset"] if last else None
+    reset = observation.reset_at
+    if reset is None:
+        return period, anchor
+    if anchor is not None and abs(reset - anchor) <= RESET_SLACK:
+        if reset != anchor:
+            db.execute("UPDATE reconciled SET jitter=jitter+1 WHERE scope=?", (scope,))
+        return period, anchor
+    if db.execute("SELECT 1 FROM resets WHERE scope=? AND reset BETWEEN ? AND ?",
+                  (scope, reset - RESET_SLACK, reset + RESET_SLACK)).fetchone():
+        return None
+    if anchor is not None:
+        if observation.observed_at < anchor:
+            # Before the known boundary, a substantially different deadline
+            # alone is not evidence of a reset. Require a usage drop larger
+            # than the App Server's integer rounding uncertainty.
+            previous = json.loads(last["snapshot"]).get("used_percent")
+            if (previous is None or observation.used_percent is None
+                    or previous - observation.used_percent <= 1):
+                return None
+        period += 1
+    db.execute("INSERT INTO resets VALUES(?,?)", (scope, reset))
+    return period, reset
+
+
+def usage_sample_is_regression(last, obs):
+    if obs.agent != "codex":
+        return False
+    previous = json.loads(last["snapshot"])
+    used = previous.get("used_percent")
+    if used is None:
+        return False
+    if obs.used_percent is None:
+        return True  # Sparse data must not erase a usable measurement.
+    if previous["source"] == "codex_app_server" and obs.source == "codex_rollout":
+        return obs.used_percent < used - 0.5
+    if obs.source == "codex_app_server" and previous["source"] == "codex_rollout":
+        return obs.used_percent - 0.5 <= used
+    return obs.used_percent < used
+
+
 def record_usage(db, observations, settings, path, now):
     """Commit snapshot, fired thresholds, and action jobs in one transaction."""
     queued = False
     with db:
         db.execute("BEGIN IMMEDIATE")
         for obs in observations:
-            if (not now - USAGE_AGE <= obs.observed_at <= now + 5
-                    or (obs.reset_at is not None and obs.reset_at <= max(now, obs.observed_at))):
-                continue
             scope = usage_digest(obs.agent, obs.pool, obs.bucket, obs.window)
             last = db.execute("SELECT * FROM windows WHERE scope=?", (scope,)).fetchone()
-            if last and obs.observed_at <= last["observed"]:
+            migrate_usage_scope(db, scope, last)
+            if (not now - USAGE_AGE <= obs.observed_at <= now + 5
+                    or (obs.reset_at is not None and obs.reset_at <= max(now, obs.observed_at))
+                    or (last and obs.observed_at <= last["observed"])):
+                note_usage_drop(db, scope)
                 continue
-            period = last["period"] if last else 1
-            prev_reset = last["reset"] if last else None
-            reset = obs.reset_at
-            if reset is not None and reset != prev_reset:
-                if not db.execute("INSERT OR IGNORE INTO resets VALUES(?,?)",
-                                  (scope, reset)).rowcount:
-                    continue  # A retired period cannot be revived by a cached snapshot.
-                if prev_reset is not None:
-                    period += 1
-            # A missing reset does not start a new period. A newly available reset
-            # attaches to an unknown period without replaying thresholds.
-            canonical_reset = reset if reset is not None else prev_reset
+            reconciled = reconcile_usage_period(db, scope, last, obs)
+            if reconciled is None:
+                note_usage_drop(db, scope)
+                continue
+            period, canonical_reset = reconciled
+            if last and period == last["period"] and usage_sample_is_regression(last, obs):
+                if canonical_reset != last["reset"]:
+                    db.execute("UPDATE windows SET reset=? WHERE scope=?", (canonical_reset, scope))
+                note_usage_drop(db, scope)
+                continue
             metadata = obs.metadata()
             db.execute("""INSERT INTO windows VALUES(?,?,?,?,?)
                        ON CONFLICT(scope) DO UPDATE SET snapshot=excluded.snapshot,
@@ -1093,6 +1189,9 @@ def record_usage(db, observations, settings, path, now):
                        (scope, json.dumps(metadata), obs.observed_at, period, canonical_reset))
             if obs.used_percent is None or obs.window not in USAGE_WINDOWS.values():
                 continue
+            if (obs.agent == "codex" and active_enabled(settings)
+                    and (not obs.verified_pool or obs.bucket is None)):
+                continue  # Cannot reconcile this source with the authenticated meter.
             selected = {}
             for rule in settings.get("rules", []):
                 if (not usage_matches(rule, obs.agent)
@@ -1100,7 +1199,9 @@ def record_usage(db, observations, settings, path, now):
                         or ("bucket" in rule and rule["bucket"] != obs.bucket)):
                     continue
                 crossed = [n for n in sorted(rule["remaining"], reverse=True)
-                           if 100 - obs.used_percent <= n and db.execute(
+                           if (100 - obs.used_percent
+                               + (0.5 if obs.source == "codex_app_server" else 0)) <= n
+                           and db.execute(
                                "INSERT OR IGNORE INTO fired VALUES(?,?,?,?)",
                                (scope, period, rule["id"], n)).rowcount]
                 if crossed:
@@ -1108,7 +1209,7 @@ def record_usage(db, observations, settings, path, now):
                         selected.setdefault(name, []).append({"rule": rule["id"], "remaining": crossed})
             if selected:
                 queue_usage_actions(db, path, settings, {
-                    "schema": 1, "type": "usage_threshold", **metadata,
+                    "schema": 1, "type": "usage_threshold", **metadata, "reset_at": canonical_reset,
                 }, selected, now)
                 queued = True
     return queued
@@ -1459,10 +1560,230 @@ def run_usage_action(path, row):
         return "delivery_unconfirmed" if row["lane"] == "pushover" else "config_invalid", None, None
 
 
+class AllowanceReadError(Exception):
+    """A safe, fixed diagnostic for an App Server query failure."""
+
+
+class CodexAllowanceRPC:
+    def __init__(self, process, deadline):
+        self.process = process
+        self.deadline = deadline
+        self.buffer = bytearray()
+        self.next_id = 0
+
+    def send(self, message):
+        self.process.stdin.write(json.dumps(message).encode() + b"\n")
+        self.process.stdin.flush()
+
+    def request(self, method, params=None):
+        self.next_id += 1
+        identity = self.next_id
+        self.send({"id": identity, "method": method, "params": params or {}})
+        with selectors.DefaultSelector() as monitor:
+            monitor.register(self.process.stdout, selectors.EVENT_READ)
+            while True:
+                while (end := self.buffer.find(b"\n")) >= 0:
+                    reply = decode(self.buffer[:end])
+                    del self.buffer[:end + 1]
+                    if reply.get("id") != identity:
+                        continue
+                    if "error" in reply:
+                        error = object_or_empty(reply["error"])
+                        message = clean(error.get("message")).lower()
+                        if error.get("code") == -32601:
+                            raise AllowanceReadError("interface_unavailable")
+                        if ("authentication" in message or "unauthorized" in message
+                                or re.search(r"\b401\b", message)):
+                            raise AllowanceReadError("authentication_required")
+                        raise AllowanceReadError("account_query_failed")
+                    if not isinstance(reply.get("result"), dict):
+                        raise AllowanceReadError("invalid_response")
+                    return reply["result"]
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0 or not monitor.select(remaining):
+                    raise AllowanceReadError("timeout")
+                chunk = os.read(self.process.stdout.fileno(), 65536)
+                if not chunk:
+                    raise AllowanceReadError("subprocess_exited")
+                self.buffer.extend(chunk)
+                if len(self.buffer) > MAX_RECORD:
+                    raise AllowanceReadError("response_too_large")
+
+
+def codex_app_usage(response, account, user, stamp):
+    """Normalize only documented fields; a verified identity is mandatory."""
+    if not usage_id(account) or not usage_id(user):
+        raise AllowanceReadError("unverified_account")
+    pool = usage_digest("codex", account, user)
+    entries = object_or_empty(response.get("rateLimitsByLimitId"))
+    if not entries:
+        single = object_or_empty(response.get("rateLimits"))
+        bucket = usage_id(single.get("limitId"))
+        entries = {bucket: single} if bucket else {}
+    for key, raw in entries.items():
+        entry = object_or_empty(raw)
+        if not usage_id(key) or entry.get("limitId") not in (None, key):
+            continue
+        for slot in ("primary", "secondary"):
+            data = object_or_empty(entry.get(slot))
+            if data:
+                value = usage_observation("codex", pool, key, slot,
+                                          data.get("windowDurationMins"), data.get("usedPercent"),
+                                          data.get("resetsAt"), stamp, "codex_app_server")
+                if (type(data.get("usedPercent")) is int and value.used_percent is not None
+                        and value.duration_minutes is not None
+                        and (data.get("resetsAt") is None or
+                             (value.reset_at is not None and value.reset_at > stamp))):
+                    yield value
+
+
+def app_account_identity(reply):
+    return (usage_id(object_or_empty(reply.get("workspaceRouting")).get("chatgptAccountId")),
+            usage_id(reply.get("userId")))
+
+
+def read_codex_allowance(codex_home, config):
+    executable = config.get("codex_path")
+    if not executable:
+        executable = shutil.which("codex")
+        if not executable:
+            for directory in (".local/bin", ".npm-global/bin"):
+                candidate = Path.home() / directory / "codex"
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    executable = str(candidate)
+                    break
+    if not executable:
+        raise AllowanceReadError("codex_executable_unavailable")
+    started = time.monotonic()
+    try:
+        process = subprocess.Popen(
+            [executable, "app-server", "--listen", "stdio://"], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=Path.home(),
+            env={**os.environ, "CODEX_HOME": str(codex_home.resolve())}, start_new_session=True,
+        )
+    except OSError as error:
+        raise AllowanceReadError("subprocess_launch_failed") from error
+    try:
+        rpc = CodexAllowanceRPC(process, started + 12)
+        rpc.request("initialize", {"clientInfo": {"name": "agent-notify", "version": "1"},
+                                   "capabilities": {"experimentalApi": True}})
+        rpc.send({"method": "initialized"})
+        before = rpc.request("account/read", {"refreshToken": False})
+        if not before.get("account"):
+            raise AllowanceReadError("authentication_required")
+        # The provider does not expose measurement time. Use request start,
+        # not receipt time, so a delayed reply cannot overtake a local sample.
+        stamp = time.time()
+        response = rpc.request("account/rateLimits/read", {"excludeResetCreditDetails": True})
+        after = rpc.request("account/read", {"refreshToken": False})
+        account, user = app_account_identity(before)
+        if (not account or not user or (account, user) != app_account_identity(after)
+                or account != response.get("accountId")):
+            raise AllowanceReadError("unverified_account")
+        observations = list(codex_app_usage(response, account, user, stamp))
+        if not observations:
+            raise AllowanceReadError("no_valid_allowance")
+        return observations
+    except OSError as error:
+        raise AllowanceReadError("subprocess_io_failed") from error
+    finally:
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=0.4)
+        except subprocess.TimeoutExpired:
+            kill_command_group(process)
+            process.wait()
+        process.stdout.close()
+
+
+def active_enabled(settings):
+    mode = settings.get("active", {}).get("mode", "off")
+    return mode == "always" or (mode == "when_rules" and any(
+        usage_matches(rule, "codex") for rule in settings.get("rules", [])))
+
+
+def active_settings(path):
+    try:
+        return usage_settings(load_config(path, False, validate_agents=False))
+    except (OSError, ValueError):
+        return {}
+
+
+class ActiveAllowance:
+    def __init__(self, path, codex_home):
+        self.path, self.codex_home = path, codex_home
+        self.results = queue.SimpleQueue()
+        self.running = False
+        self.next_due = 0
+        self.failures = 0
+        self.query_options = {}
+
+    def query(self, config):
+        try:
+            self.results.put((read_codex_allowance(self.codex_home, config), None))
+        except AllowanceReadError as error:
+            self.results.put(([], str(error)))
+        except (OSError, ValueError):
+            self.results.put(([], "subprocess_io_failed"))
+
+    def poll(self, settings):
+        enabled = active_enabled(settings)
+        config = settings.get("active", {})
+        interval = config.get("interval_seconds", 120)
+        if self.running:
+            try:
+                rows, error = self.results.get_nowait()
+            except queue.Empty:
+                return []
+            self.running = False
+            self.failures = min(6, self.failures + 1) if error else 0
+            delay = max(interval, min(900, interval * 2 ** self.failures))
+            self.next_due = time.monotonic() + delay
+            try:
+                with usage_db() as db, db:
+                    profile = usage_profile(self.path)
+                    db.execute("INSERT INTO active_reads(profile,finished,error) VALUES(?,?,?)",
+                               (profile, time.time(), error))
+                    db.execute("""DELETE FROM active_reads WHERE profile=? AND id NOT IN
+                                  (SELECT id FROM active_reads WHERE profile=? ORDER BY id DESC LIMIT 30)
+                                  AND id != COALESCE((SELECT MAX(id) FROM active_reads
+                                      WHERE profile=? AND error IS NULL), -1)""",
+                               (profile, profile, profile))
+            except (OSError, sqlite3.Error, ValueError):
+                pass
+            return rows if enabled and config == self.query_options else []
+        if enabled and time.monotonic() >= self.next_due:
+            self.running = True
+            self.query_options = config
+            threading.Thread(target=self.query, args=(config,), daemon=True).start()
+        return []
+
+
+def usage_refresh(path, home):
+    settings = usage_settings(load_config(path, False, validate_agents=False))
+    try:
+        rows = read_codex_allowance(home, settings.get("active", {}))
+    except AllowanceReadError as error:
+        print(f"agent-notify: allowance refresh: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps({"measurement": "read-only App Server query",
+                      "windows": [row.metadata() for row in rows]}, indent=2))
+    return 0
+
+
+
 def usage_report(path):
     settings = usage_settings(load_config(path, False, validate_agents=False))
     result = {
         "measurement": "cached observations only",
+        "passive": settings.get("passive", True),
+        "active": {"mode": settings.get("active", {}).get("mode", "off"),
+                   "eligible": active_enabled(settings),
+                   "interval_seconds": settings.get("active", {}).get("interval_seconds", 120),
+                   "last_success": None, "last_attempt": None, "recent_failures": []},
         "sources": {"codex": "local token_count.rate_limits rollouts when available",
                     "claude": "optional status-line callback; unavailable if absent"},
         "rules": settings.get("rules", []), "blocking": settings.get("blocking", []),
@@ -1471,8 +1792,28 @@ def usage_report(path):
     if usage_db_path().is_file():
         now = time.time()
         with usage_db(readonly=True) as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "active_reads" in tables:
+                profile = usage_profile(path)
+                result["active"]["last_success"] = db.execute(
+                    "SELECT MAX(finished) FROM active_reads WHERE profile=? AND error IS NULL",
+                    (profile,)).fetchone()[0]
+                attempt = db.execute(
+                    "SELECT finished,error FROM active_reads WHERE profile=? ORDER BY id DESC LIMIT 1",
+                    (profile,)).fetchone()
+                result["active"]["last_attempt"] = dict(attempt) if attempt else None
+                result["active"]["recent_failures"] = [dict(r) for r in db.execute(
+                    """SELECT finished,error FROM active_reads WHERE profile=? AND error IS NOT NULL
+                       ORDER BY id DESC LIMIT 8""", (profile,))]
             for row in db.execute("SELECT * FROM windows ORDER BY observed DESC LIMIT 100"):
                 window = json.loads(row["snapshot"])
+                window["period"] = row["period"]
+                window["canonical_reset_at"] = row["reset"]
+                if "reconciled" in tables:
+                    counts = db.execute("SELECT jitter,dropped FROM reconciled WHERE scope=?",
+                                        (row["scope"],)).fetchone()
+                    if counts:
+                        window["reconciliation"] = dict(counts)
                 window["age_seconds"] = max(0, round(now - row["observed"]))
                 window["stale"] = window["age_seconds"] > USAGE_AGE or bool(
                     row["reset"] and row["reset"] <= now)
@@ -1567,6 +1908,10 @@ def main():
         default=Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")),
     )
     actions.add_parser("usage", help="Inspect cached usage and automatic action outcomes")
+    actions.add_parser("usage-refresh", help="Read Codex allowance once without changing state").add_argument(
+        "--codex-home", type=Path,
+        default=Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")),
+    )
     actions.add_parser("usage-statusline", help="Accept Claude status-line JSON on stdin")
     runner = actions.add_parser("run-usage-actions", description="Internal automatic action worker")
     runner.add_argument("lane", choices=USAGE_ACTION_LANES)
@@ -1602,6 +1947,8 @@ def main():
             except ValueError as error:
                 print(f"agent-notify: {error}", file=sys.stderr)
                 return 1
+        elif args.action == "usage-refresh":
+            return usage_refresh(args.config, args.codex_home)
         elif args.action == "usage-statusline":
             usage_statusline(args.config)
         elif args.action == "run-usage-actions":

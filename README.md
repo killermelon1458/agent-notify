@@ -288,7 +288,8 @@ private `config.json`. The ordinary terminal quota alert is unchanged.
   notification filtering still applies only to its original interactive
   CLI source. Codex's supported App Server `account/rateLimits/read` can
   refresh account data separately and reports `rateLimitsByLimitId`.
-  Agent Notify does not poll that API or start a model turn.
+  Agent Notify can read that API on demand or through opt-in background
+  monitoring. Neither path starts a model turn.
 - **Claude Code 2.1.340:** The optional status-line callback reads
   `rate_limits.five_hour` and `rate_limits.seven_day` when the installed
   client supplies them, typically after the first API response on an
@@ -380,14 +381,21 @@ combined into one notification or command per action name for that window.
 Overlapping rules list their matches together when the same action is due.
 Any-window rules evaluate each window separately. The same rule ID and
 threshold fire once per agent, pool, bucket, window and period, even with
-concurrent sessions or after restarting. A new explicit reset timestamp
-opens a period, including an early reset. An already retired reset cannot
-reopen its period. Older observations and expired snapshots do not trigger.
+concurrent sessions or after restarting. Reset seconds within five seconds of the fixed period anchor are reconciled
+as the same period. The anchor does not follow each incoming sample. Past
+the anchor, a genuinely different deadline opens a new period. Before the
+anchor, an early reset needs both a different deadline and a usage drop
+greater than one percentage point. An already retired reset cannot reopen
+its period. Older observations and expired snapshots do not trigger.
 If a reset is missing, it does not open a new period. The first later known
 reset attaches to that period without repeating alerts. If the source never
 reports resets, deduplication stays in that period instead of guessing a
-rollover. A provider reset with no detectable metadata change cannot be
-distinguished. Blocking commands use the existing session and quota-window
+rollover. A provider reset without sufficient deadline and usage evidence
+cannot be distinguished. Legacy scopes with nearby reset aliases reconcile
+on first observation. The existing period and action history are preserved,
+and the union of fired thresholds from the corresponding recent legacy
+periods is carried forward to avoid replay. The old database did not record
+a mapping from reset seconds to period numbers, so recovery is conservative. Blocking commands use the existing session and quota-window
 scope, since a terminal error often has no bucket or account identity.
 
 ### Command execution and security
@@ -499,3 +507,79 @@ whose output you have reviewed. Approved output is stored in the private queue
 while its alert is pending and removed from the job on terminal delivery or
 interrupted-delivery recovery. This is not a guarantee of secure erasure from
 storage or backups.
+
+### Optional active Codex allowance monitoring
+
+The existing Codex watcher can read the authenticated account even while no
+Codex sessions are open. Configure this in the private Agent Notify config
+and continue to use the existing user watcher service:
+
+```json
+{
+  "usage": {
+    "passive": true,
+    "active": {
+      "mode": "when_rules",
+      "interval_seconds": 120,
+      "codex_path": "/home/YOUR_USER/.npm-global/bin/codex"
+    }
+  }
+}
+```
+
+- `passive` defaults to `true`. Set it to `false` to stop evaluating
+  rollout allowance snapshots. This does not disable terminal quota
+  notifications or the Claude status-line adapter.
+- `active.mode` defaults to `off`. `when_rules` polls only if there is a
+  Codex or any-agent threshold rule. `always` continuously polls while the
+  watcher is running, including without thresholds. A blocking-event-only
+  rule does not require active reads.
+- `interval_seconds` defaults to 120 and accepts 60–3,600. An unsuccessful
+  read backs off, up to 900 seconds when the configured interval is shorter
+  than that. It never retries faster than the configured interval.
+- `codex_path` is an optional absolute executable path. Set it explicitly
+  for a watcher whose service PATH differs from the interactive shell. The
+  default checks PATH, then the user's `.local/bin` and `.npm-global/bin`.
+
+The watcher makes one bounded read through a short-lived, dedicated stdio
+App Server child and does not wait for it in the rollout scan. It uses the
+watcher's Codex home, reads the account identity before and after the rate
+limit call, and checks the response account against both. Matching account
+and user IDs, bucket ID, and reported window duration map to the existing
+passive threshold scope. A reply without verified identity is rejected.
+While active mode is eligible, passive samples with an unidentified pool
+or bucket remain visible but cannot independently trigger a threshold.
+Legacy fallback firings cannot be attributed to a verified account.
+
+The App Server returns rounded integer percentages and no backend
+measurement timestamp. A query is stamped when the rate limit request
+starts. Same-period Codex samples that regress beyond source precision are
+ignored, and an overlapping rounded result does not overwrite a finer rollout
+reading. Active samples can trigger only when the threshold is crossed even
+allowing for half a percentage point of rounding. For example, an active
+reading of 97% used can be displayed as 3% remaining but cannot by itself fire
+a 3% rule. A precise rollout reading at the threshold can. Neither source
+guarantees a warning before a fast usage jump.
+
+```sh
+~/.local/bin/agent-notify usage
+~/.local/bin/agent-notify usage-refresh
+```
+
+`usage` is read-only and includes cached source and age, the reported and
+canonical reset separately, period number, reconciliation counts, configured
+polling eligibility, last successful read, last attempt, and recent failure
+categories. `usage-refresh` performs one supported account read, prints
+normalized measurements, and leaves the cache and actions untouched. It
+works with polling off. Pass `--codex-home PATH` after `usage-refresh` when
+needed. The automatic poller stores only named failure categories such as
+`authentication_required`, `interface_unavailable`, `unverified_account`
+and `timeout`. There are no login, reset-credit, thread, or model requests.
+
+On Obtuse with Codex 0.174.0, two one-shot measurement samples initialized
+in 0.19–0.24 s and answered the rate-limit RPC in 0.25–0.30 s. Each used
+about 0.28 s of child CPU and about 106–110 MiB RSS while running. Total
+elapsed including identity and shutdown checks was 0.95–1.07 s. A reused
+child's three queries took 0.23–0.32 s each while holding about 112 MiB RSS.
+The default favors releasing this memory between polls over saving the
+small startup cost. These are local samples, not latency or usage guarantees.

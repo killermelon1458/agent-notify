@@ -109,8 +109,10 @@ class UsageTests(unittest.TestCase):
         self.assertTrue(self.observe(observation(reset_at=None)))
         self.assertFalse(self.observe(observation(reset_at=NOW+200, observed_at=NOW+1), now=NOW+1))
         # Changed reset time while the prior window is still active.
-        self.assertTrue(self.observe(observation(reset_at=NOW+50, observed_at=NOW+2), now=NOW+2))
-        self.assertFalse(self.observe(observation(reset_at=None, observed_at=NOW+3), now=NOW+3))
+        self.assertFalse(self.observe(observation(reset_at=NOW+50, used_percent=10,
+                                                  observed_at=NOW+2), now=NOW+2))
+        self.assertTrue(self.observe(observation(reset_at=NOW+50, observed_at=NOW+3), now=NOW+3))
+        self.assertFalse(self.observe(observation(reset_at=None, observed_at=NOW+3.5), now=NOW+3.5))
         self.assertFalse(self.observe(observation(reset_at=NOW+200, observed_at=NOW+4), now=NOW+4))
         self.assertTrue(self.observe(observation(reset_at=NOW+900, observed_at=NOW+51), now=NOW+51))
         self.assertEqual(len(self.queued()), 3)
