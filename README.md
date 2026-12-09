@@ -268,3 +268,170 @@ during HTTPS connection setup. For a sandbox denial check the command path and
 approval rule. For other connection failures check DNS, TLS, proxy configuration,
 and connectivity. A timeout, disconnect, or unreadable response after connection
 setup may leave delivery `unknown`. Check the device before resending.
+
+## Account usage thresholds and actions
+
+`agent-notify usage` reports cached usage, observation age, reset timestamps
+(Unix seconds), configured rules, fired thresholds in each current period,
+and recent action outcomes. It performs no network request and creates no
+state. An empty or stale window is not a current measurement. Usage
+notifications and commands are off until you configure rules in the existing
+private `config.json`. The ordinary terminal quota alert is unchanged.
+
+### Usage sources
+
+- **Codex 0.174.0:** The existing watcher checks local CLI, exec, and supported
+  editor rollout records every two seconds for structured
+  `event_msg / token_count / rate_limits` snapshots. It uses reported
+  percentages and window lengths, never raw token counts. The watcher can
+  replay up to five minutes of recent records on restart. Terminal quota
+  notification filtering still applies only to its original interactive
+  CLI source. Codex's supported App Server `account/rateLimits/read` can
+  refresh account data separately and reports `rateLimitsByLimitId`.
+  Agent Notify does not poll that API or start a model turn.
+- **Claude Code 2.1.340:** The optional status-line callback reads
+  `rate_limits.five_hour` and `rate_limits.seven_day` when the installed
+  client supplies them, typically after the first API response on an
+  eligible subscription. A callback time records when Claude displayed the
+  snapshot, which can be cached. Claude does not supply account or bucket
+  identity in these fields. Use a separate profile or set a distinct
+  `usage.claude_pool` label when changing accounts. The installer leaves
+  your existing status line alone. To opt in, add this to Claude's
+  `settings.json` if you do not already have a status line, or have your
+  existing status-line script forward a copy of its input and discard the
+  adapter's stdout. Keep your own script's usual rendering.
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "/home/YOUR_USER/.local/bin/agent-notify usage-statusline"
+  }
+}
+```
+
+Use the actual installation path. If your automatic integration uses a
+non-default config path, pass the same `--config` before `usage-statusline`.
+The adapter optionally prints the available percentages and discards all
+input except whitelisted usage fields. Starting a fresh Claude session loads
+the status-line setting. A missing field, unavailable subscription interface,
+or unidentified duration does not turn into zero usage or trigger a
+threshold. The supported actionable lengths are 300 minutes (`five_hour`)
+and 10,080 minutes (`weekly`). Other lengths may appear in diagnostics.
+Codex includes the provider's metered bucket. Claude's bucket is unknown.
+Unidentified Codex accounts share one local fallback pool. Account identities
+from Codex session metadata are hashed. Separate state directories for truly
+separate installations do not share deduplication.
+
+### Configuration example
+
+Merge this optional top-level fragment with your existing Pushover and agent
+configuration. Edit only the private configuration. Use stable, unique rule
+IDs. Keep the executable and its directory under trusted ownership.
+
+```json
+{
+  "usage": {
+    "claude_pool": "personal",
+    "commands": {
+      "record-low-usage": {
+        "argv": ["/home/YOUR_USER/bin/record-low-usage", "--source", "agent-notify"],
+        "timeout_seconds": 15
+      }
+    },
+    "rules": [
+      {
+        "id": "weekly-alert",
+        "agent": "any",
+        "window": "weekly",
+        "remaining": [20, 10, 5],
+        "actions": ["pushover"]
+      },
+      {
+        "id": "codex-short-command",
+        "agent": "codex",
+        "window": "five_hour",
+        "bucket": "codex",
+        "remaining": [2],
+        "actions": ["record-low-usage"]
+      }
+    ],
+    "blocking": [
+      {
+        "id": "blocked-command",
+        "agent": "any",
+        "actions": ["record-low-usage"]
+      }
+    ]
+  }
+}
+```
+
+`agent` and `window` default to `any`. Omit `bucket` to include any
+bucket, including unknown. Thresholds are distinct whole percentages
+from 0 to 100 **remaining**. Rules can name one or more command IDs
+and/or `pushover`. Blocking rules name commands, because the existing
+`agents.<agent>.usage_limit` setting continues to control the original
+blocking Pushover alert independently.
+
+The first valid observation at or below a threshold triggers it. If an
+observation crosses several thresholds, they are recorded separately and
+combined into one notification or command per action name for that window.
+Overlapping rules list their matches together when the same action is due.
+Any-window rules evaluate each window separately. The same rule ID and
+threshold fire once per agent, pool, bucket, window and period, even with
+concurrent sessions or after restarting. A new explicit reset timestamp
+opens a period, including an early reset. An already retired reset cannot
+reopen its period. Older observations and expired snapshots do not trigger.
+If a reset is missing, it does not open a new period. The first later known
+reset attaches to that period without repeating alerts. If the source never
+reports resets, deduplication stays in that period instead of guessing a
+rollover. A provider reset with no detectable metadata change cannot be
+distinguished. Blocking commands use the existing session and quota-window
+scope, since a terminal error often has no bucket or account identity.
+
+### Command execution and security
+
+Commands receive one JSON object followed by a newline on stdin. Schema 1
+includes `type` (`usage_threshold` or `usage_limit`), `agent`,
+`source`, `observed_at` (Unix seconds), `reset_at` (Unix seconds or null),
+and `matches` (rule IDs, with crossed `remaining` thresholds for threshold
+events). Threshold events also include `pool`, `bucket`, `window`,
+`duration_minutes`, `used_percent`, and `remaining_percent`. Blocking
+events omit unavailable window and account fields. No transcripts, raw
+account IDs, or credentials are included. The event is data and never
+inserted into argv.
+
+A short-lived worker runs each configured absolute executable directly with
+its fixed argv, from `/`, as the existing unprivileged user. Its environment
+contains only `PATH=/usr/bin:/bin`, the user's `HOME`, and `LANG=C.UTF-8`.
+Stdout and stderr are discarded. Use trusted executables and inspect results
+with `agent-notify usage`. Each config path has one serial command worker and
+a separate serial Pushover worker. The configured timeout defaults to 30
+seconds and can be 1–300 seconds. The worker cleans up the command process
+group after exit or timeout. Trusted commands should remain in that group
+and must not daemonize. There is no cooperative registration or execution
+interface, and none of the usage worker commands are covered by cooperative
+sandbox exemptions.
+
+Queueing and threshold reservation are transactional in the private
+`$XDG_STATE_HOME/agent-notify/usage/events.sqlite` database. Unclaimed jobs
+can resume on the next watcher poll, configured Claude callback, or matching
+blocking event. On recovery a previously claimed job becomes `unknown`
+rather than running twice. Commands that start an external side effect
+should implement their own idempotency if needed. A changed usage
+configuration cancels pending jobs from the previous configuration when
+claimed. The diagnostics show queue and claim timestamps, final outcomes,
+and exit status when available. A hard worker kill outside systemd cannot
+guarantee cleanup of an already detached command. Failed or unconfirmed
+deliveries are not retried automatically.
+
+Remove the `usage` rules to disable future actions. Remove the optional
+Claude status-line command to stop its observations. To undo a runtime
+upgrade, restore the installed runtime and metadata from the installer
+snapshot, then restart the existing Codex user watcher. Preserve credentials
+and automatic/cooperative databases. The usage database can remain in place
+for a later reinstallation.
+
+Sources: [Codex App Server rate limits](https://developers.openai.com/codex/app-server#rate-limits-chatgpt)
+and [Claude status-line fields](https://code.claude.com/docs/en/statusline).

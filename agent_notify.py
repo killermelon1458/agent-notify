@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import sqlite3
 import stat
@@ -430,9 +431,10 @@ def event_timestamp(record):
 class Rollouts:
     """Read complete appended JSONL records with independent in-memory file cursors."""
 
-    def __init__(self, root, since, deliver):
+    def __init__(self, root, since, deliver, observe=None):
         self.root, self.since, self.deliver = root, since, deliver
         self.cursors = {}
+        self.observe = observe
 
     def poll(self):
         for path in self.root.rglob("rollout-*.jsonl"):
@@ -466,15 +468,19 @@ class Rollouts:
                 record = decode(raw)
                 if record.get("type") == "session_meta":
                     meta = object_or_empty(record.get("payload"))
-                    if not codex_main(meta):
+                    if not codex_main(meta) and not (self.observe is not None and codex_usage_main(meta)):
                         stream.seek(info.st_size)
                         break
                 elif event_timestamp(record) >= self.since:
+                    if self.observe is not None:
+                        self.observe.extend(codex_usage(meta, record))
                     self.deliver(codex_event(meta, record))
             self.cursors[path] = identity, stream.tell(), meta, skipping
 
 
 def guarded_dispatch(event, path):
+    if event is not None and event.category == "usage_limit":
+        collect_usage(path, event=event)
     try:
         dispatch(event, path)
     except (OSError, ValueError, sqlite3.Error, URLError):
@@ -486,10 +492,14 @@ def watch(codex_home, path):
     # initial replay, and the shared database absorbs duplicates after a restart.
     installed = state_path() / "codex-installed"
     floor = float(installed.read_text()) if installed.is_file() else time.time()
+    observations = []
     watcher = Rollouts(codex_home / "sessions", max(floor, time.time() - 300),
-                       lambda event: guarded_dispatch(event, path))
+                       lambda event: guarded_dispatch(event, path), observations)
     while True:
         watcher.poll()
+        observations.sort(key=lambda obs: obs.observed_at)
+        collect_usage(path, observations, wake=True)
+        observations.clear()
         time.sleep(2)
 
 
@@ -851,6 +861,445 @@ def cooperative_parsers(actions):
     actions.add_parser("deliver-due", description="Internal entry point for the scheduler service")
 
 
+# Usage observations and actions are kept separate from automatic delivery's
+# existing event identities, cooperative jobs, and Pushover history.
+USAGE_AGE = 600
+USAGE_WINDOWS = {300: "five_hour", 10080: "weekly"}
+USAGE_ACTION_LANES = ("command", "pushover")
+USAGE_WORKERS = []
+
+
+def usage_id(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,80}", value) else None
+
+
+def usage_digest(*parts):
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def usage_settings(config):
+    """Validate optional settings separately to keep existing features isolated."""
+    usage = config.get("usage", {})
+    if not isinstance(usage, dict) or usage.keys() - {"rules", "blocking", "commands", "claude_pool"}:
+        raise ValueError("Invalid usage configuration")
+    commands = usage.get("commands", {})
+    if not isinstance(commands, dict):
+        raise ValueError("Usage commands must be an object")
+    for name, command in commands.items():
+        if not usage_id(name) or name == "pushover" or not isinstance(command, dict):
+            raise ValueError("Invalid usage command name or definition")
+        argv = command.get("argv")
+        timeout = command.get("timeout_seconds", 30)
+        if (command.keys() - {"argv", "timeout_seconds"} or not isinstance(argv, list)
+                or not 1 <= len(argv) <= 64
+                or any(not isinstance(a, str) or "\0" in a or len(a) > 8192 for a in argv)
+                or not Path(argv[0]).is_absolute()
+                or type(timeout) is not int or not 1 <= timeout <= 300):
+            raise ValueError("Usage command requires an absolute argv and a timeout of 1–300 seconds")
+    known = set(commands) | {"pushover"}
+    ids = set()
+    for section in ("rules", "blocking"):
+        rules = usage.get(section, [])
+        if not isinstance(rules, list) or len(rules) > 100:
+            raise ValueError("Usage rule lists must contain at most 100 rules")
+        for rule in rules:
+            if not isinstance(rule, dict) or not usage_id(rule.get("id")) or rule["id"] in ids:
+                raise ValueError("Usage rules need unique IDs")
+            ids.add(rule["id"])
+            if rule.get("agent", "any") not in (*AGENTS, "any"):
+                raise ValueError("Unknown usage rule agent")
+            actions = rule.get("actions")
+            allowed = known if section == "rules" else set(commands)
+            if (not isinstance(actions, list) or not actions
+                    or any(not isinstance(a, str) or a not in allowed for a in actions)
+                    or len(set(actions)) != len(actions)):
+                raise ValueError("Usage rule actions must name distinct supported actions")
+            keys = {"id", "agent", "actions"}
+            if section == "rules":
+                keys |= {"window", "bucket", "remaining"}
+                limits = rule.get("remaining")
+                if (not isinstance(limits, list) or not 1 <= len(limits) <= 100
+                        or any(type(n) is not int or not 0 <= n <= 100 for n in limits)
+                        or len(set(limits)) != len(limits)
+                        or rule.get("window", "any") not in ("any", *USAGE_WINDOWS.values())
+                        or ("bucket" in rule and not usage_id(rule["bucket"]))):
+                    raise ValueError("Invalid remaining thresholds, usage window, or bucket")
+            if rule.keys() - keys:
+                raise ValueError("Unexpected usage rule fields")
+    if "claude_pool" in usage and not usage_id(usage["claude_pool"]):
+        raise ValueError("Claude pool must be a short identifier")
+    return usage
+
+
+@dataclass(frozen=True)
+class UsageObservation:
+    agent: str
+    pool: str
+    bucket: str | None
+    window: str
+    duration_minutes: int | None
+    used_percent: float | None
+    reset_at: int | None
+    observed_at: float
+    source: str
+
+    def metadata(self):
+        result = vars(self).copy()
+        result["remaining_percent"] = (None if self.used_percent is None else
+                                       round(100 - self.used_percent, 6))
+        return result
+
+
+def usage_observation(agent, pool, bucket, slot, minutes, used, reset, stamp, source):
+    minutes = minutes if type(minutes) is int and 0 < minutes <= 5256000 else None
+    window = USAGE_WINDOWS.get(minutes, f"minutes:{minutes}" if minutes else f"unknown:{slot}")
+    used = float(used) if type(used) in (int, float) and 0 <= used <= 100 else None
+    reset = reset if type(reset) is int and 0 < reset <= 253402300799 else None
+    return UsageObservation(agent, pool, usage_id(bucket), window, minutes, used, reset, stamp, source)
+
+
+def codex_usage_main(meta):
+    return (meta.get("source") in ("cli", "exec", "vscode")
+            and not meta.get("parent_thread_id"))
+
+
+def codex_usage(meta, record):
+    payload = object_or_empty(record.get("payload"))
+    if (not codex_usage_main(meta) or record.get("type") != "event_msg"
+            or payload.get("type") != "token_count"):
+        return
+    rate = object_or_empty(payload.get("rate_limits"))
+    account = usage_id(meta.get("creator_account_id"))
+    user = usage_id(meta.get("creator_user_id"))
+    pool = usage_digest("codex", account, user) if account else "local-unknown"
+    stamp = event_timestamp(record)
+    for slot in ("primary", "secondary"):
+        data = object_or_empty(rate.get(slot))
+        if data:
+            yield usage_observation("codex", pool, rate.get("limit_id"), slot,
+                                    data.get("window_minutes"), data.get("used_percent"),
+                                    data.get("resets_at"), stamp, "codex_rollout")
+
+
+def claude_usage(payload, pool, stamp):
+    rate = object_or_empty(payload.get("rate_limits"))
+    for slot, minutes in (("five_hour", 300), ("seven_day", 10080)):
+        data = object_or_empty(rate.get(slot))
+        if data:
+            yield usage_observation("claude", usage_digest("claude", pool) if pool else "local-unknown",
+                                    None, slot, minutes, data.get("used_percentage"),
+                                    data.get("resets_at"), stamp, "claude_statusline")
+
+
+def usage_db_path():
+    return state_path() / "usage" / "events.sqlite"
+
+
+@contextmanager
+def usage_db(*, readonly=False):
+    path = usage_db_path()
+    if not readonly:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder = path.parent.lstat()
+    if (not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid()
+            or stat.S_IMODE(folder.st_mode) != 0o700):
+        raise ValueError("Usage state directory must be private and owned by the current user")
+    if path.exists() or path.is_symlink():
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077):
+            raise ValueError("Usage database must be a private regular file")
+    target = path.as_uri() + "?mode=ro" if readonly else path
+    with closing(sqlite3.connect(target, uri=readonly, timeout=0.15)) as db:
+        db.row_factory = sqlite3.Row
+        if not readonly:
+            with db:
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS windows (
+                        scope TEXT PRIMARY KEY, snapshot TEXT NOT NULL, observed REAL NOT NULL,
+                        period INTEGER NOT NULL, reset INTEGER);
+                    CREATE TABLE IF NOT EXISTS resets (
+                        scope TEXT, reset INTEGER, PRIMARY KEY(scope,reset));
+                    CREATE TABLE IF NOT EXISTS fired (
+                        scope TEXT, period INTEGER, rule TEXT, threshold INTEGER,
+                        PRIMARY KEY(scope,period,rule,threshold));
+                    CREATE TABLE IF NOT EXISTS blocked (
+                        id TEXT PRIMARY KEY, expires REAL NOT NULL);
+                    CREATE TABLE IF NOT EXISTS actions (
+                        id INTEGER PRIMARY KEY, profile TEXT NOT NULL, version TEXT NOT NULL,
+                        name TEXT NOT NULL, lane TEXT NOT NULL, event TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending', queued REAL NOT NULL,
+                        started REAL, finished REAL, exit_code INTEGER);
+                    CREATE INDEX IF NOT EXISTS action_queue ON actions(profile,lane,status,id);
+                """)
+        yield db
+
+
+def usage_profile(path):
+    return usage_digest(str(path.resolve()))
+
+
+def queue_usage_actions(db, path, settings, metadata, selected, now):
+    profile = usage_profile(path)
+    version = usage_digest(settings)
+    for name, matches in selected.items():
+        event = {**metadata, "matches": matches}
+        db.execute("""INSERT INTO actions(profile,version,name,lane,event,queued)
+                      VALUES(?,?,?,?,?,?)""",
+                   (profile, version, name, "pushover" if name == "pushover" else "command",
+                    json.dumps(event), now))
+
+
+def usage_matches(rule, agent):
+    return rule.get("agent", "any") in ("any", agent)
+
+
+def record_usage(db, observations, settings, path, now):
+    """Commit snapshot, fired thresholds, and action jobs in one transaction."""
+    queued = False
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        for obs in observations:
+            if (not now - USAGE_AGE <= obs.observed_at <= now + 5
+                    or (obs.reset_at is not None and obs.reset_at <= max(now, obs.observed_at))):
+                continue
+            scope = usage_digest(obs.agent, obs.pool, obs.bucket, obs.window)
+            last = db.execute("SELECT * FROM windows WHERE scope=?", (scope,)).fetchone()
+            if last and obs.observed_at <= last["observed"]:
+                continue
+            period = last["period"] if last else 1
+            prev_reset = last["reset"] if last else None
+            reset = obs.reset_at
+            if reset is not None and reset != prev_reset:
+                if not db.execute("INSERT OR IGNORE INTO resets VALUES(?,?)",
+                                  (scope, reset)).rowcount:
+                    continue  # A retired period cannot be revived by a cached snapshot.
+                if prev_reset is not None:
+                    period += 1
+            # A missing reset does not start a new period. A newly available reset
+            # attaches to an unknown period without replaying thresholds.
+            canonical_reset = reset if reset is not None else prev_reset
+            metadata = obs.metadata()
+            db.execute("""INSERT INTO windows VALUES(?,?,?,?,?)
+                       ON CONFLICT(scope) DO UPDATE SET snapshot=excluded.snapshot,
+                       observed=excluded.observed, period=excluded.period, reset=excluded.reset""",
+                       (scope, json.dumps(metadata), obs.observed_at, period, canonical_reset))
+            if obs.used_percent is None or obs.window not in USAGE_WINDOWS.values():
+                continue
+            selected = {}
+            for rule in settings.get("rules", []):
+                if (not usage_matches(rule, obs.agent)
+                        or rule.get("window", "any") not in ("any", obs.window)
+                        or ("bucket" in rule and rule["bucket"] != obs.bucket)):
+                    continue
+                crossed = [n for n in sorted(rule["remaining"], reverse=True)
+                           if 100 - obs.used_percent <= n and db.execute(
+                               "INSERT OR IGNORE INTO fired VALUES(?,?,?,?)",
+                               (scope, period, rule["id"], n)).rowcount]
+                if crossed:
+                    for name in rule["actions"]:
+                        selected.setdefault(name, []).append({"rule": rule["id"], "remaining": crossed})
+            if selected:
+                queue_usage_actions(db, path, settings, {
+                    "schema": 1, "type": "usage_threshold", **metadata,
+                }, selected, now)
+                queued = True
+    return queued
+
+
+def record_blocking(db, event, settings, path, now):
+    rules = [rule for rule in settings.get("blocking", []) if usage_matches(rule, event.agent)]
+    if not rules:
+        return False
+    window, ttl = quota_window(event.reset, now)
+    selected = {}
+    with db:
+        db.execute("DELETE FROM blocked WHERE expires<=?", (now,))
+        for rule in rules:
+            key = usage_digest(event.agent, event.session, window, rule["id"])
+            if db.execute("INSERT OR IGNORE INTO blocked VALUES(?,?)", (key, now + ttl)).rowcount:
+                for name in rule["actions"]:
+                    selected.setdefault(name, []).append({"rule": rule["id"]})
+        if selected:
+            reset = None
+            try:
+                instant = dt.datetime.fromisoformat(event.reset)
+                reset = int(instant.timestamp()) if instant.tzinfo else None
+            except (ValueError, OverflowError, OSError):
+                pass
+            queue_usage_actions(db, path, settings, {
+                "schema": 1, "type": "usage_limit", "agent": event.agent, "observed_at": now,
+                "reset_at": reset, "source": "terminal_quota",
+            }, selected, now)
+    return bool(selected)
+
+
+def collect_usage(path, observations=(), event=None, *, wake=False):
+    """A short enqueue only. Failures here cannot change automatic delivery."""
+    USAGE_WORKERS[:] = [child for child in USAGE_WORKERS if child.poll() is None]
+    observations = list(observations)
+    if not observations and event is None and not (wake and usage_db_path().is_file()):
+        return
+    try:
+        config = load_config(path, False, validate_agents=False)
+        try:
+            settings = usage_settings(config)
+        except ValueError:
+            settings = {}
+        if event is not None and not settings.get("blocking"):
+            return
+        with usage_db() as db:
+            queued = record_usage(db, observations, settings, path, time.time()) if observations else False
+            if event is not None:
+                queued = record_blocking(db, event, settings, path, time.time()) or queued
+            if queued or wake:
+                kick_usage_workers(db, path)
+    except (OSError, ValueError, sqlite3.Error):
+        # Keep Codex watcher, Claude status line and existing notifications independent.
+        return
+
+
+def kick_usage_workers(db, path):
+    profile = usage_profile(path)
+    for lane in USAGE_ACTION_LANES:
+        if db.execute("""SELECT 1 FROM actions WHERE profile=? AND lane=?
+                        AND status IN ('pending','running') LIMIT 1""", (profile, lane)).fetchone() is None:
+            continue
+        lock = usage_db_path().parent / f"{profile}-{lane}.lock"
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "rb"):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            child = subprocess.Popen(
+                [sys.executable, "-I", str(Path(__file__).resolve()), "--config", str(path.resolve()),
+                 "run-usage-actions", lane, str(fd)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, pass_fds=(fd,),
+            )
+            # Long-lived watchers must reap workers that have already exited.
+            USAGE_WORKERS.append(child)
+
+
+def execute_usage_command(command, metadata):
+    argv = command["argv"]
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LANG": "C.UTF-8"}
+    try:
+        child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, cwd="/", env=env,
+                                 start_new_session=True)
+    except (OSError, ValueError):
+        return "launch_failed", None
+    try:
+        try:
+            child.communicate((json.dumps(metadata) + "\n").encode(),
+                              timeout=command.get("timeout_seconds", 30))
+            return ("completed" if child.returncode == 0 else "failed"), child.returncode
+        except subprocess.TimeoutExpired:
+            return "timeout", None
+    finally:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait()
+        child.stdin.close()
+
+
+def run_usage_worker(path, lane, fd):
+    def terminate(signum, frame):
+        raise SystemExit(1)
+    signal.signal(signal.SIGTERM, terminate)
+    with os.fdopen(fd, "rb"), usage_db() as db:
+        profile = usage_profile(path)
+        with db:
+            db.execute("""UPDATE actions SET status='unknown',finished=?
+                         WHERE profile=? AND lane=? AND status='running'""",
+                       (time.time(), profile, lane))
+        while True:
+            with db:
+                row = db.execute("""UPDATE actions SET status='running',started=?
+                              WHERE id=(SELECT id FROM actions WHERE profile=? AND lane=?
+                                      AND status='pending' ORDER BY id LIMIT 1)
+                              RETURNING *""", (time.time(), profile, lane)).fetchone()
+            if row is None:
+                return
+            status, code = run_usage_action(path, row)
+            with db:
+                db.execute("UPDATE actions SET status=?,finished=?,exit_code=? WHERE id=?",
+                           (status, time.time(), code, row["id"]))
+
+
+def run_usage_action(path, row):
+    try:
+        config = load_config(path, row["lane"] == "pushover", validate_agents=False)
+        settings = usage_settings(config)
+        if usage_digest(settings) != row["version"]:
+            return "config_changed", None
+        event = json.loads(row["event"])
+        if row["lane"] == "command":
+            return execute_usage_command(settings["commands"][row["name"]], event)
+        name = NAMES[event["agent"]]
+        thresholds = sorted({n for match in event["matches"] for n in match["remaining"]}, reverse=True)
+        reset = event["reset_at"]
+        label = event["window"] + (f" ({event['bucket']})" if event["bucket"] else "")
+        message = f"{label}: {event['remaining_percent']:g}% remaining"
+        message += f"\nThresholds reached: {', '.join(map(str, thresholds))}%"
+        if reset:
+            message += "\nReset: " + dt.datetime.fromtimestamp(reset, dt.timezone.utc).isoformat()
+        message += f"\nHost: {socket.gethostname()}"
+        push(config, f"{name} · Usage threshold reached", message)
+        return "accepted", None
+    except (OSError, ValueError, KeyError, AttributeError):
+        return "delivery_unconfirmed" if row["lane"] == "pushover" else "config_invalid", None
+
+
+def usage_report(path):
+    settings = usage_settings(load_config(path, False, validate_agents=False))
+    result = {
+        "measurement": "cached observations only",
+        "sources": {"codex": "local token_count.rate_limits rollouts when available",
+                    "claude": "optional status-line callback; unavailable if absent"},
+        "rules": settings.get("rules", []), "blocking": settings.get("blocking", []),
+        "windows": [], "action_outcomes": [],
+    }
+    if usage_db_path().is_file():
+        now = time.time()
+        with usage_db(readonly=True) as db:
+            for row in db.execute("SELECT * FROM windows ORDER BY observed DESC LIMIT 100"):
+                window = json.loads(row["snapshot"])
+                window["age_seconds"] = max(0, round(now - row["observed"]))
+                window["stale"] = window["age_seconds"] > USAGE_AGE or bool(
+                    row["reset"] and row["reset"] <= now)
+                window["triggered"] = [dict(x) for x in db.execute(
+                    "SELECT rule,threshold FROM fired WHERE scope=? AND period=? ORDER BY rule,threshold DESC",
+                    (row["scope"], row["period"]))]
+                result["windows"].append(window)
+            result["action_outcomes"] = [dict(x) for x in db.execute(
+                """SELECT id,name,lane,status,queued,started,finished,exit_code
+                   FROM actions WHERE profile=? ORDER BY id DESC LIMIT 50""", (usage_profile(path),))]
+    available = {row["agent"] for row in result["windows"] if row["used_percent"] is not None}
+    result["source_status"] = {agent: ("cached" if agent in available else "no usable observations")
+                               for agent in AGENTS}
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def usage_statusline(path):
+    raw = sys.stdin.buffer.read(MAX_RECORD + 1)
+    payload = decode(raw) if len(raw) <= MAX_RECORD else {}
+    try:
+        settings = usage_settings(load_config(path, False, validate_agents=False))
+        observations = list(claude_usage(payload, settings.get("claude_pool"), time.time()))
+        collect_usage(path, observations, wake=True)
+        parts = [f"{obs.window}: {100 - obs.used_percent:g}% left"
+                 for obs in observations if obs.used_percent is not None]
+        if parts:
+            print(" · ".join(parts))
+    except (OSError, ValueError):
+        return
+
+
 def doctor(path):
     load_config(path)
     print("Pushover configuration: private, valid key format")
@@ -912,6 +1361,11 @@ def main():
         "--codex-home", type=Path,
         default=Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")),
     )
+    actions.add_parser("usage", help="Inspect cached usage and automatic action outcomes")
+    actions.add_parser("usage-statusline", help="Accept Claude status-line JSON on stdin")
+    runner = actions.add_parser("run-usage-actions", description="Internal automatic action worker")
+    runner.add_argument("lane", choices=USAGE_ACTION_LANES)
+    runner.add_argument("fd", type=int)
     cooperative_parsers(actions)
     args = parser.parse_args()
     if args.action in COOPERATIVE_ACTIONS:
@@ -937,6 +1391,16 @@ def main():
             guarded_dispatch(resolve_codex_stop(payload), args.config)
         elif args.action == "watch-codex":
             watch(args.codex_home, args.config)
+        elif args.action == "usage":
+            try:
+                return usage_report(args.config)
+            except ValueError as error:
+                print(f"agent-notify: {error}", file=sys.stderr)
+                return 1
+        elif args.action == "usage-statusline":
+            usage_statusline(args.config)
+        elif args.action == "run-usage-actions":
+            run_usage_worker(args.config, args.lane, args.fd)
         elif args.action == "test":
             push(load_config(args.config), "Agent Notify · Test", f"Host: {socket.gethostname()}")
             print("Pushover accepted the test notification.")
