@@ -1,0 +1,3 @@
+<!-- agent-notify:cooperative:begin -->
+Agent Notify is available at `~/.local/bin/agent-notify`. When the user explicitly requests a notification, use `send` immediately or when you observe their milestone, then continue the assignment as requested. Do not send unsolicited progress alerts. Use `schedule` for durable timed delivery of predetermined content, `scheduled` to inspect pending jobs, `unschedule` to cancel, and `history` to inspect outcomes. Scheduling neither starts an agent nor generates future information. In-session waits are not durable scheduling. In Codex, spell out the absolute executable path in a standalone shell command so its approval rule can match. Run `~/.local/bin/agent-notify <command> --help` for syntax.
+<!-- agent-notify:cooperative:end -->

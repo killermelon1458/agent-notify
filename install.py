@@ -195,7 +195,17 @@ def edit_codex(path, command, add, tx, originally_present):
             tx.write(path, dump(doc))
 
 
-def remove_instructions(path, tx, originally_present):
+def refuse_symlink(path, follow):
+    """Standalone writes never silently follow a link into a file that another tool may own."""
+    if path.is_symlink() and not follow:
+        raise ValueError(
+            f"Instruction file {path} is a symbolic link; Agent Notify will not write through it. "
+            "Use --instructions managed when another tool owns that file, or pass "
+            "--follow-instruction-symlinks to write the link target intentionally"
+        )
+
+
+def remove_instructions(path, tx, originally_present, follow_symlinks=False):
     if not path.is_file():
         return
     before = path.read_bytes()
@@ -208,6 +218,7 @@ def remove_instructions(path, tx, originally_present):
         raise ValueError(f"Malformed agent-notify instruction block in {path}")
     after = block.sub(b"", before)
     if after != before:
+        refuse_symlink(path, follow_symlinks)
         if not after and not originally_present:
             tx.remove(path)
         else:
@@ -216,26 +227,44 @@ def remove_instructions(path, tx, originally_present):
 
 COOP_START = b"<!-- agent-notify:cooperative:begin -->"
 COOP_END = b"<!-- agent-notify:cooperative:end -->"
-COOP_BLOCK = (
-    COOP_START + b"\n"
-    b"Agent Notify is available at `~/.local/bin/agent-notify`. When the user explicitly "
-    b"requests a notification, use `send` immediately or when you observe their milestone, "
-    b"then continue the assignment as requested. Do not send unsolicited progress alerts. "
-    b"Use `schedule` for durable timed delivery of predetermined content, `scheduled` to "
-    b"inspect pending jobs, `unschedule` to cancel, and `history` to inspect outcomes. "
-    b"Scheduling neither starts an agent nor generates future information. In-session waits "
-    b"are not durable scheduling. In Codex, spell out the absolute executable path in a "
-    b"standalone shell command so its approval rule can match. Run `~/.local/bin/agent-notify <command> --help` for syntax.\n"
-    + COOP_END + b"\n"
-)
+# The cooperative instructions have one source: this version-controlled fragment.
+# Standalone installations prepend it to the agent instruction file. Managed
+# installations leave that file to the host, which must include the fragment unchanged.
+FRAGMENT = SOURCE / "instructions" / "cooperative.md"
+INSTRUCTION_MODES = ("standalone", "managed")
+
+
+def load_fragment(path=None):
+    """Return the cooperative block; refuse a missing, unreadable or malformed fragment."""
+    path = FRAGMENT if path is None else path
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise ValueError(f"Agent Notify instruction fragment is missing or unreadable: {path}") from None
+    body = data[len(COOP_START) + 1:-(len(COOP_END) + 1)]
+    if (not data.startswith(COOP_START + b"\n") or not data.endswith(COOP_END + b"\n")
+            or data.count(COOP_START) != 1 or data.count(COOP_END) != 1
+            or b"\r" in data or not body.strip()):
+        raise ValueError(f"Agent Notify instruction fragment is malformed: {path}")
+    return data
+
+
+try:
+    COOP_BLOCK = load_fragment()
+except ValueError:
+    COOP_BLOCK = None  # maintain() reports the problem before it changes anything.
 
 
 def claude_imports(claude, codex):
-    if not claude.is_file():
+    try:
+        if not claude.is_file():
+            return False
+        lines = claude.read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
         return False
     # Recognize a simple top-level import. For other import layouts, install
     # equivalent instructions directly rather than infer transitive imports.
-    for line in claude.read_text().splitlines():
+    for line in lines:
         if not line.strip():
             continue
         if re.fullmatch(r"@[^\s`]+", line):
@@ -247,20 +276,29 @@ def claude_imports(claude, codex):
     return False
 
 
-def edit_cooperative_instructions(data, desired, paths, tx):
+def instruction_files(paths):
+    """The files each agent reads: (Codex global or non-empty override, Claude CLAUDE.md)."""
     codex = paths["codex_home"] / "AGENTS.md"
     override = codex.with_name("AGENTS.override.md")
     # Codex falls back to AGENTS.md when the override has no content.
     if override.is_file() and override.read_bytes().strip():
         codex = override
-    claude = paths["claude"].with_name("CLAUDE.md")
+    return codex, paths["claude"].with_name("CLAUDE.md")
+
+
+def edit_cooperative_instructions(data, desired, paths, tx, follow_symlinks=False):
+    codex, claude = instruction_files(paths)
+    links = {}
     wanted = set()
     if "codex" in desired:
         wanted.add(codex.resolve())
+        links[codex.resolve()] = codex
     if "claude" in desired and ("codex" not in desired or not claude_imports(claude, codex)):
         wanted.add(claude.resolve())
+        links[claude.resolve()] = claude
     previous = {Path(path): existed for path, existed in data.get("cooperative_instructions", {}).items()}
     ownership = {}
+    block = load_fragment() if wanted else None
     pattern = re.compile(rb"(?m)^" + re.escape(COOP_START) + rb"\n.*?^"
                          + re.escape(COOP_END) + rb"\n", re.S)
     for path in sorted(wanted | previous.keys()):
@@ -271,9 +309,10 @@ def edit_cooperative_instructions(data, desired, paths, tx):
         existed = previous.get(path, path.is_file())
         after = plain
         if path in wanted:
-            after = COOP_BLOCK + plain
+            after = block + plain
             ownership[str(path)] = existed
         if after != before:
+            refuse_symlink(links.get(path, path), follow_symlinks)
             if after or existed:
                 tx.write(path, after)
             else:
@@ -282,6 +321,33 @@ def edit_cooperative_instructions(data, desired, paths, tx):
         data["cooperative_instructions"] = ownership
     else:
         data.pop("cooperative_instructions", None)
+
+
+def holds_fragment(path, block):
+    try:
+        text = path.read_bytes()
+    except OSError:
+        return False
+    return text.count(block) == 1 and text.count(COOP_START) == 1 and text.count(COOP_END) == 1
+
+
+def check_managed_instructions(desired, paths):
+    """Read-only: the host-owned instruction files must already carry the fragment unchanged."""
+    block = load_fragment()
+    codex, claude = instruction_files(paths)
+    missing = []
+    if "codex" in desired and not holds_fragment(codex, block):
+        missing.append(str(codex))
+    if "claude" in desired and not (
+        holds_fragment(claude, block) or (claude_imports(claude, codex) and holds_fragment(codex, block))
+    ):
+        missing.append(str(claude))
+    if missing:
+        raise ValueError(
+            "Managed instructions: the host instruction source must contain the Agent Notify "
+            "fragment exactly once and unchanged (see `install.py print-instructions`): "
+            + ", ".join(missing)
+        )
 
 
 def remove_codex_legacy(path, wrapper, tx):
@@ -476,6 +542,10 @@ def systemctl(*args):
 
 
 def configure(args):
+    if args.action == "print-instructions":
+        sys.stdout.buffer.write(load_fragment())
+        sys.stdout.flush()
+        return 0
     state = state_path()
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "install.lock").open("a") as lock:
@@ -507,6 +577,12 @@ def maintain(args, state):
     codex_hooks = paths["codex_home"] / "hooks.json"
     stop_command = data.get("codex_command", codex_command(binary, cfg))
     removing = args.action in ("uninstall", "rollback")
+    # The instruction mode is persisted, so update, uninstall and rollback keep it
+    # unless the operator explicitly passes --instructions again.
+    mode = getattr(args, "instructions", None) or data.get("instructions", "standalone")
+    if mode not in INSTRUCTION_MODES:
+        raise ValueError(f"Unknown instruction mode in {metadata}: {mode}")
+    follow_symlinks = bool(getattr(args, "follow_instruction_symlinks", False))
     scheduler_installed = (state / "scheduler-installation.json").is_file()
     if args.action == "update" and not current and not scheduler_installed:
         raise ValueError("No integrations are installed. Run install first.")
@@ -524,6 +600,8 @@ def maintain(args, state):
         not data.get("unit_digest") or checksum(unit.read_bytes()) != data["unit_digest"]
     ):
         raise ValueError(f"Existing service file is not the installed agent-notify unit: {unit}")
+    if mode == "managed" and not removing:
+        check_managed_instructions(desired, paths)
     if old_systemd or new_systemd:
         subprocess.run(
             ["systemctl", "--user", "show-environment"],
@@ -559,7 +637,10 @@ def maintain(args, state):
                 data["codex_command"] = stop_command
             edit_codex(codex_hooks, stop_command, "codex" in desired, tx,
                        data["codex_hooks_original"])
-            remove_instructions(paths["codex"], tx, data["codex_original"])
+            if mode == "standalone":
+                remove_instructions(paths["codex"], tx, data["codex_original"], follow_symlinks)
+            elif paths["codex"].is_file() and START.encode() in paths["codex"].read_bytes():
+                print(f"Left the legacy agent-notify block in host-owned {paths['codex']} unchanged.")
             if "codex" not in desired:
                 data.pop("codex_command", None)
                 data.pop("codex_hooks_original", None)
@@ -575,7 +656,14 @@ def maintain(args, state):
         if args.action == "rollback":
             restore_legacy(data["legacy"], tx)
             data["legacy"] = {}
-        edit_cooperative_instructions(data, desired, paths, tx)
+        if mode == "standalone":
+            edit_cooperative_instructions(data, desired, paths, tx, follow_symlinks)
+            data.pop("released_cooperative_instructions", None)
+        elif data.get("cooperative_instructions"):
+            # Hand ownership to the host without rewriting or removing its files.
+            data["released_cooperative_instructions"] = data.pop("cooperative_instructions")
+            print("Released cooperative-instruction ownership to the host; no instruction file was changed.")
+        data["instructions"] = mode
         if not desired and not scheduler_installed:
             tx.remove(binary)
             data.pop("runtime_digest", None)
@@ -604,6 +692,7 @@ def maintain(args, state):
                 subprocess.run(["systemctl", "--user", "restart", UNIT], check=False)
         raise
     print("Installed integrations:", ", ".join(sorted(desired)) or "none")
+    print("Instruction mode:", mode)
     print("Private configuration:", cfg)
     if tx.directory:
         print("Backup snapshot:", tx.directory)
@@ -618,7 +707,8 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("install", "update", "uninstall", "rollback",
-                                                  "scheduler-install", "scheduler-remove"), nargs="?", default="install")
+                                                  "scheduler-install", "scheduler-remove", "print-instructions"),
+                        nargs="?", default="install")
     parser.add_argument("--agents", nargs="+", choices=AGENTS)
     service = parser.add_mutually_exclusive_group()
     service.add_argument("--no-systemd", action="store_true", default=None,
@@ -626,6 +716,12 @@ def main():
     service.add_argument("--systemd", dest="no_systemd", action="store_false",
                          help="manage the Codex watcher with the user service")
     parser.add_argument("--legacy-env", type=Path, help="migrate known legacy wrappers and credentials")
+    parser.add_argument("--instructions", choices=INSTRUCTION_MODES,
+                        help="standalone (default): manage the cooperative block in the agent instruction file; "
+                             "managed: never write that file and require the host to include the fragment. "
+                             "The choice is remembered.")
+    parser.add_argument("--follow-instruction-symlinks", action="store_true",
+                        help="in standalone mode, allow writing through a symlinked instruction file")
     args = parser.parse_args()
     if args.action == "rollback" and args.agents:
         parser.error("rollback applies to all integrations")

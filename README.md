@@ -60,7 +60,7 @@ cd "$HOME/git/agent-notify"
 "$HOME/.local/bin/agent-notify" doctor
 ```
 
-For bundle-based updates, recreate and transfer the bundle, then use `git pull --ff-only "$HOME/agent-notify.bundle" main` inside the destination checkout before running the installer. An update recopies the runtime and restarts its user service when needed. The Codex restoration upgrade appends the managed Stop hook to the global `hooks.json` and removes the managed instruction block from the previously recorded instruction file. It does not restart an agent session.
+For bundle-based updates, recreate and transfer the bundle, then use `git pull --ff-only "$HOME/agent-notify.bundle" main` inside the destination checkout before running the installer. An update recopies the runtime and restarts its user service when needed. The Codex restoration upgrade appends the managed Stop hook to the global `hooks.json` and removes the managed instruction block from the previously recorded instruction file. It does not restart an agent session. With `--instructions managed` (see [Instruction modes](#instruction-modes)) the installer edits no instruction file at all.
 
 Run `./install.sh uninstall` to remove the installed agents, or add `--agents claude` or `--agents codex` to remove just one. Private configuration, backups, and the deduplication database are retained. Stop a foreground watcher manually if you used `--no-systemd`. Restart agents to reload changed registrations and instruction files.
 
@@ -158,6 +158,40 @@ manages a single shared block. Open fresh agent sessions to pick up the block.
 Agents can discover the CLI through these instructions and read command help.
 A separate skill or MCP server adds another discovery surface for this small
 interface, so neither is required.
+
+#### Instruction modes
+
+The short instructions have one source, [`instructions/cooperative.md`](instructions/cooperative.md),
+including its begin and end markers. `./install.sh print-instructions` prints
+it exactly. The installer has two modes for the agent instruction files, and
+it remembers the chosen mode for later `update`, `uninstall` and `rollback`
+runs:
+
+- `--instructions standalone` (the default for a new installation) keeps the
+  behavior described above. The installer prepends the block to each selected
+  agent's effective file and removes it again on uninstall. If that file is a
+  symbolic link, the installer stops rather than write into the link target,
+  which may belong to another tool. Pass `--follow-instruction-symlinks` to
+  write the target intentionally.
+- `--instructions managed` is for machines where another tool or repository
+  owns the global instructions. The installer never writes, removes or
+  reorders any instruction file, through links or otherwise, and transaction
+  rollback never touches one. It still manages hooks, permissions, the
+  watcher and the scheduler. Before changing anything it checks, read-only,
+  that each selected agent's effective file contains the fragment exactly
+  once and unchanged: Codex's non-empty `AGENTS.override.md` or `AGENTS.md`,
+  and Claude's `CLAUDE.md` directly or through a simple leading `@` import of
+  that Codex file. A missing, unreadable, dangling, duplicated or stale copy
+  stops the installation with an error. Other import layouts are not
+  followed, so include the fragment directly in such a file.
+
+Switching an existing standalone installation with
+`update --instructions managed` releases ownership without editing any file.
+The block stays where it is, the host becomes responsible for it, and the
+previous ownership record is kept under `released_cooperative_instructions`
+in the installation metadata. A legacy `agent-notify:begin` block is also
+left in place, with a message. `update --instructions standalone` returns to
+the default behavior.
 
 For “notify me when the build finishes,” the agent waits for or observes the
 build, invokes `send`, then continues the remaining work. For “send this
