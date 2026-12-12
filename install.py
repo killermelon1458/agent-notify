@@ -15,7 +15,10 @@ import tempfile
 import time
 import tomllib
 
-from agent_notify import AGENTS, CLAUDE_HOOKS, SCHEDULER, config_path, load_config, state_path, xdg
+from agent_notify import (
+    AGENTS, CLAUDE_HOOKS, CLAUDE_LEGACY_HOOKS, SCHEDULER, config_path, load_config,
+    state_path, xdg,
+)
 
 SOURCE = Path(__file__).resolve().parent
 UNIT = "agent-notify-codex.service"
@@ -123,26 +126,51 @@ def edit_claude(path, command, add, tx, originally_present=True, had_hooks=True)
     doc = read_json(path)
     before = copy.deepcopy(doc)
     hooks = doc.setdefault("hooks", {})
-    for event, matcher in CLAUDE_HOOKS.items():
+    for event in (*CLAUDE_HOOKS, *CLAUDE_LEGACY_HOOKS):
+        configurations = CLAUDE_HOOKS.get(event, ())
         groups = hooks.get(event, [])
         kept = []
-        found = False
+        found = set()
         for group in groups:
-            items = [item for item in group["hooks"] if item.get("command") != command]
+            matcher = group.get("matcher")
+            async_hook = next(
+                (expected_async for expected_matcher, expected_async in configurations
+                 if expected_matcher == matcher),
+                None,
+            )
+            items = []
+            for item in group["hooks"]:
+                if item.get("command") != command:
+                    items.append(item)
+                elif add and async_hook is not None and matcher not in found:
+                    normalized = {
+                        **item,
+                        "type": "command",
+                        "command": command,
+                        "timeout": 20,
+                    }
+                    if async_hook:
+                        normalized["async"] = True
+                    else:
+                        normalized.pop("async", None)
+                    items.append(normalized)
+                    found.add(matcher)
             if len(items) != len(group["hooks"]):
-                if add and not found:
-                    kept.append(group)
-                    found = True
-                elif items:
+                if items:
                     kept.append({**group, "hooks": items})
             else:
                 kept.append(group)
-        if add and not found:
-            handler = {"type": "command", "command": command, "timeout": 20}
-            group = {"hooks": [handler]}
-            if matcher is not None:
-                group["matcher"] = matcher
-            kept.append(group)
+        if add:
+            for matcher, async_hook in configurations:
+                if matcher in found:
+                    continue
+                handler = {"type": "command", "command": command, "timeout": 20}
+                if async_hook:
+                    handler["async"] = True
+                group = {"hooks": [handler]}
+                if matcher is not None:
+                    group["matcher"] = matcher
+                kept.append(group)
         if kept:
             hooks[event] = kept
         else:

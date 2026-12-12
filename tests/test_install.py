@@ -73,17 +73,21 @@ class InstallerTests(unittest.TestCase):
         initial = settings.read_bytes()
         installed_hooks = json.loads(initial)["hooks"]
         self.assertEqual(installed_hooks["PreToolUse"][0], bash_hook)
-        for event in ("PermissionRequest", "Elicitation", "PreToolUse"):
-            self.assertTrue(any(
-                any(item.get("command") == self.state()["claude_command"]
-                    for item in group.get("hooks", []))
-                for group in installed_hooks[event]
-            ))
-        self.assertTrue(any(
-            group.get("matcher") == "AskUserQuestion"
-            and any(item.get("command") == self.state()["claude_command"]
-                    for item in group.get("hooks", []))
-            for group in installed_hooks["PreToolUse"]
+        command = self.state()["claude_command"]
+        for event, configurations in notify.CLAUDE_HOOKS.items():
+            for matcher, async_hook in configurations:
+                self.assertTrue(any(
+                    group.get("matcher") == matcher
+                    and any(item.get("command") == command
+                            and bool(item.get("async", False)) == async_hook
+                            for item in group.get("hooks", []))
+                    for group in installed_hooks[event]
+                ))
+        self.assertFalse(any(
+            item.get("command") == command
+            for event in notify.CLAUDE_LEGACY_HOOKS
+            for group in installed_hooks.get(event, [])
+            for item in group.get("hooks", [])
         ))
         self.run_installer(agents=["claude"])
         self.assertEqual(settings.read_bytes(), initial)
@@ -129,6 +133,80 @@ class InstallerTests(unittest.TestCase):
         config_path.chmod(0o600)
         self.assertEqual(notify.doctor(config_path), 0)
         self.assertIn("Claude Code hooks: registered", self.output.getvalue())
+
+    def test_update_normalizes_only_managed_claude_hook_shapes(self):
+        self.run_installer(agents=["claude"])
+        settings = self.claude / "settings.json"
+        doc = json.loads(settings.read_text())
+        command = self.state()["claude_command"]
+        groups = doc["hooks"]["Notification"]
+        permission = next(group for group in groups
+                          if group.get("matcher") == "permission_prompt")
+        permission["matcher"] = ""
+        handler = next(item for item in permission["hooks"]
+                       if item.get("command") == command)
+        handler.pop("async")
+        permission["hooks"].append({"type": "command", "command": "/unrelated/notification"})
+        doc["hooks"]["PermissionRequest"] = [{"matcher": "Bash", "hooks": [
+            {"type": "command", "command": command},
+            {"type": "command", "command": "/unrelated/permission"},
+        ]}]
+        settings.write_text(json.dumps(doc))
+
+        self.run_installer("update")
+
+        installed = json.loads(settings.read_text())["hooks"]
+        normalized = next(
+            item
+            for group in installed["Notification"]
+            if group.get("matcher") == "permission_prompt"
+            for item in group["hooks"]
+            if item.get("command") == command
+        )
+        self.assertTrue(normalized["async"])
+        self.assertEqual(
+            installed["Notification"][0]["hooks"][-1]["command"],
+            "/unrelated/notification",
+        )
+        self.assertEqual(
+            installed["PermissionRequest"][0]["hooks"][-1]["command"],
+            "/unrelated/permission",
+        )
+        self.assertFalse(any(
+            item.get("command") == command
+            for event in notify.CLAUDE_LEGACY_HOOKS
+            for group in installed.get(event, [])
+            for item in group["hooks"]
+        ))
+        self.run_installer("uninstall", agents=["claude"])
+        removed = json.loads(settings.read_text())["hooks"]
+        self.assertFalse(any(
+            item.get("command") == command
+            for event, groups in removed.items()
+            for group in groups
+            for item in group.get("hooks", [])
+        ))
+        self.assertIn("/unrelated/notification", json.dumps(removed))
+        self.assertIn("/unrelated/permission", json.dumps(removed))
+
+    def test_doctor_rejects_missing_async_notification_shape(self):
+        self.run_installer(agents=["claude"])
+        settings = self.claude / "settings.json"
+        doc = json.loads(settings.read_text())
+        handler = next(
+            item for group in doc["hooks"]["Notification"]
+            if group.get("matcher") == "permission_prompt"
+            for item in group["hooks"]
+        )
+        handler.pop("async")
+        settings.write_text(json.dumps(doc))
+        config_path = notify.config_path()
+        config = json.loads(config_path.read_text())
+        config["pushover"] = {"token": "A" * 30, "user": "B" * 30}
+        config_path.write_text(json.dumps(config))
+        config_path.chmod(0o600)
+        self.assertEqual(notify.doctor(config_path), 0)
+        self.assertIn("Claude Code hooks: missing or disabled", self.output.getvalue())
 
     def test_cooperative_shared_import_and_independent_removal(self):
         codex = self.codex / "AGENTS.md"

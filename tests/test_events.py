@@ -1,7 +1,9 @@
 import collections
 import concurrent.futures
+import contextlib
 import dataclasses
 import datetime as dt
+import io
 import json
 import os
 from pathlib import Path
@@ -9,8 +11,10 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs
 
 import agent_notify as notify
@@ -195,7 +199,7 @@ class EventTests(unittest.TestCase):
         for event in ("PreToolUse", "Notification", "SubagentStop", "PostCompact",
                       "TaskCompleted", "TeammateIdle", "UserPromptSubmit"):
             self.assertIsNone(notify.claude_event(claude(event, last_assistant_message=marked)))
-        for notification in ("idle_prompt", "auth_success", "permission_prompt",
+        for notification in ("idle_prompt", "auth_success",
                              "agent_needs_input", "agent_completed",
                              "quota_auto_resume_fired", "elicitation_complete"):
             self.assertIsNone(notify.claude_event(claude(
@@ -222,43 +226,62 @@ class EventTests(unittest.TestCase):
                                           error_details={"code": "insufficient_credits"}))
         self.assertIn("Add credits", result.intervention)
 
-    def test_claude_owner_intervention_events_are_structured_and_private(self):
+    def test_claude_agent_type_alone_keeps_main_session_events(self):
+        marked = "The assignment is finished.\n" + notify.MARKER
+        completion = notify.claude_event(claude(
+            "Stop", agent_type="reviewer", last_assistant_message=marked, turn_id="turn",
+        ))
+        quota = notify.claude_event(claude(
+            "StopFailure", agent_type="reviewer", error="rate_limit",
+            last_assistant_message=CLAUDE_QUOTA,
+        ))
+        permission = notify.claude_event(claude(
+            "Notification", agent_type="reviewer", notification_type="permission_prompt",
+            prompt_id="prompt-one",
+        ))
+        self.assertEqual(completion.category, "completion")
+        self.assertEqual(quota.category, "usage_limit")
+        self.assertEqual(permission.category, "owner_intervention")
+        for child in (
+            {"agent_id": "child-id"},
+            {"is_sidechain": True},
+            {"teammate_name": "teammate"},
+            {"transcript_path": "/tmp/project/subagents/child.jsonl"},
+        ):
+            with self.subTest(child=child):
+                event = notify.claude_event(claude(
+                    "Notification", notification_type="permission_prompt", **child,
+                ))
+                self.assertIsNone(event)
+
+    def test_claude_owner_intervention_notifications_are_structured_and_private(self):
         permission = claude(
-            "PermissionRequest", permission_mode="default", tool_name="Bash",
-            tool_input={"command": "private-token-123", "description": "private detail"},
+            "Notification", notification_type="permission_prompt", prompt_id="prompt-1",
+            message="private tool and path details", title="private title",
         )
         result = notify.claude_event(permission)
         self.assertEqual(result.category, "owner_intervention")
+        self.assertEqual(result.identity, "prompt:permission_prompt:prompt-1")
         self.assertIn("permission decision", result.intervention)
         title, body = notify.notification(result, {})
         self.assertIn("Owner action needed", title)
         self.assertIn("Claude Code is waiting for a permission decision.", body)
-        self.assertNotIn("private-token-123", body)
-        self.assertNotIn("private detail", body)
-
-        question = notify.claude_event(claude(
-            "PreToolUse", tool_name="AskUserQuestion", tool_use_id="question-one",
-            tool_input={"questions": [{"question": "private question"}]},
-        ))
-        self.assertEqual(question.category, "owner_intervention")
-        self.assertIn("clarification question", question.intervention)
+        self.assertNotIn("private tool", body)
+        self.assertNotIn("private title", body)
 
         form = notify.claude_event(claude(
-            "Elicitation", mcp_server_name="private-server", mode="form",
-            elicitation_id="elicitation-one", message="private prompt",
-            requested_schema={"properties": {"secret": {"type": "string"}}},
+            "Notification", notification_type="elicitation_dialog", prompt_id="prompt-2",
+            message="private form contents",
         ))
         url = notify.claude_event(claude(
-            "Elicitation", mcp_server_name="private-server", mode="url",
-            elicitation_id="elicitation-two", message="Sign in",
-            url="https://private.example/login?token=secret",
+            "Notification", notification_type="elicitation_url_dialog", prompt_id="prompt-3",
+            message="https://private.example/login?token=secret",
         ))
         self.assertIn("MCP server", form.intervention)
         self.assertIn("browser-based", url.intervention)
         for event in (form, url):
             title, body = notify.notification(event, {})
-            self.assertNotIn("private-server", body)
-            self.assertNotIn("private prompt", body)
+            self.assertNotIn("private form contents", body)
             self.assertNotIn("private.example", body)
             self.assertNotIn("secret", body)
 
@@ -267,10 +290,11 @@ class EventTests(unittest.TestCase):
                       "account_on_hold", "cloud_credential_error"):
             with self.subTest(error=error):
                 result = notify.claude_event(claude(
-                    "StopFailure", error=error, turn_id="turn-auth",
+                    "StopFailure", error=error, prompt_id="prompt-auth",
                     last_assistant_message="private API error details",
                 ))
                 self.assertEqual(result.category, "owner_intervention")
+                self.assertEqual(result.identity, "prompt:prompt-auth")
                 self.assertNotIn("private API error details", notify.notification(result, {})[1])
         for error in ("rate_limit", "server_error", "invalid_request", "unknown"):
             with self.subTest(error=error):
@@ -282,13 +306,16 @@ class EventTests(unittest.TestCase):
     def test_claude_owner_intervention_rejects_nonblocking_and_incomplete_events(self):
         for payload in (
             claude("PermissionRequest", tool_name="Bash", tool_input={"command": "x"},
-                   permission_mode="dontAsk"),
+                   permission_mode="default"),
             claude("PermissionRequest", tool_name="Bash"),
             claude("PermissionRequest", tool_input={"command": "x"}),
-            claude("PreToolUse", tool_name="Bash", tool_input={"command": "x"}),
-            claude("PreToolUse", tool_name="AskUserQuestion", tool_input=None),
+            claude("PreToolUse", tool_name="AskUserQuestion",
+                   tool_input={"questions": [{"question": "Need a clarification"}]}),
             claude("Elicitation", mode="form", message="x"),
             claude("Notification", notification_type="idle_prompt"),
+            claude("Notification", notification_type="agent_needs_input"),
+            claude("Notification", notification_type="elicitation_complete"),
+            claude("Notification", notification_type="unknown"),
             claude("Stop", last_assistant_message="I need a decision."),
             claude("UserPromptSubmit", prompt="Please clarify"),
         ):
@@ -299,69 +326,50 @@ class EventTests(unittest.TestCase):
             agent_id="child-agent",
         )))
         self.assertIsNone(notify.claude_event(claude(
-            "Elicitation", mcp_server_name="server", mode="form",
-            agent_type="subagent",
+            "Notification", notification_type="permission_prompt",
+            agent_id="child-agent", agent_type="subagent",
         )))
 
     def test_owner_intervention_episode_identity_deduplicates_and_reopens(self):
         first = notify.claude_event(claude(
-            "PermissionRequest", permission_mode="default", tool_name="Bash",
-            tool_input={"command": "first"},
+            "Notification", notification_type="permission_prompt", prompt_id="prompt-one",
         ))
         duplicate = notify.claude_event(claude(
-            "PermissionRequest", permission_mode="default", tool_name="Bash",
-            tool_input={"command": "first"},
+            "Notification", notification_type="permission_prompt", prompt_id="prompt-one",
         ))
         distinct = notify.claude_event(claude(
-            "PermissionRequest", permission_mode="default", tool_name="Bash",
-            tool_input={"command": "second"},
+            "Notification", notification_type="permission_prompt", prompt_id="prompt-two",
         ))
-        reopened = notify.claude_event(claude(
-            "Elicitation", mcp_server_name="server", mode="form", elicitation_id="form-2",
-        ))
-        reopened_again = notify.claude_event(claude(
-            "Elicitation", mcp_server_name="server", mode="form", elicitation_id="form-3",
+        distinct_type = notify.claude_event(claude(
+            "Notification", notification_type="elicitation_dialog", prompt_id="prompt-one",
         ))
         unidentified = notify.claude_event(claude(
-            "Elicitation", mcp_server_name="server", mode="form", message="first request",
+            "Notification", notification_type="permission_prompt",
         ))
         unidentified_duplicate = notify.claude_event(claude(
-            "Elicitation", mcp_server_name="server", mode="form", message="first request",
-        ))
-        unidentified_distinct = notify.claude_event(claude(
-            "Elicitation", mcp_server_name="server", mode="form", message="second request",
-        ))
-        question = {"questions": [{"question": "Choose a supported option"}]}
-        first_question = notify.claude_event(claude(
-            "PreToolUse", tool_name="AskUserQuestion", tool_use_id="question-call-1",
-            tool_input=question,
-        ))
-        second_question = notify.claude_event(claude(
-            "PreToolUse", tool_name="AskUserQuestion", tool_use_id="question-call-2",
-            tool_input=question,
+            "Notification", notification_type="permission_prompt",
         ))
         self.assertEqual(first.identity, duplicate.identity)
         self.assertNotEqual(first.identity, distinct.identity)
-        self.assertNotEqual(reopened.identity, reopened_again.identity)
+        self.assertNotEqual(first.identity, distinct_type.identity)
         self.assertEqual(unidentified.identity, unidentified_duplicate.identity)
-        self.assertNotEqual(unidentified.identity, unidentified_distinct.identity)
-        self.assertNotEqual(first_question.identity, second_question.identity)
+        self.assertTrue(unidentified.identity.startswith("fallback:"))
         with tempfile.TemporaryDirectory() as temp, patch.dict(
             os.environ, {"XDG_STATE_HOME": temp}
         ):
-            self.assertTrue(notify.reserve(first))
-            self.assertFalse(notify.reserve(duplicate))
-            self.assertTrue(notify.reserve(distinct))
-            self.assertTrue(notify.reserve(reopened))
-            self.assertTrue(notify.reserve(reopened_again))
-            self.assertTrue(notify.reserve(unidentified))
-            self.assertFalse(notify.reserve(unidentified_duplicate))
-            self.assertTrue(notify.reserve(unidentified_distinct))
-            self.assertTrue(notify.reserve(first_question))
-            self.assertTrue(notify.reserve(second_question))
+            now = 1_000_000
+            self.assertTrue(notify.reserve(first, now))
+            self.assertFalse(notify.reserve(duplicate, now))
+            self.assertTrue(notify.reserve(distinct, now))
+            self.assertTrue(notify.reserve(distinct_type, now))
+            self.assertTrue(notify.reserve(unidentified, now))
+            self.assertFalse(notify.reserve(unidentified_duplicate, now))
+            self.assertTrue(notify.reserve(unidentified_duplicate, now + 1800))
+            self.assertFalse(notify.reserve(first, now + notify.DAYS_30 - 1))
+            self.assertTrue(notify.reserve(first, now + notify.DAYS_30))
             stored = (notify.state_path() / "events.sqlite").read_bytes()
-            self.assertNotIn(b"first", stored)
-            self.assertNotIn(b"Choose a supported option", stored)
+            self.assertNotIn(b"prompt-one", stored)
+            self.assertNotIn(b"permission_prompt", stored)
 
     def test_owner_intervention_is_opt_in_for_existing_configuration(self):
         config = {"agents": {"claude": {"completion": True, "usage_limit": True}}}
@@ -386,7 +394,7 @@ class EventTests(unittest.TestCase):
         }
         event = notify.Event(
             "claude", "owner_intervention", "session-one", "/work/project",
-            "PermissionRequest:fingerprint", intervention="safe summary",
+            "prompt:permission_prompt:prompt-1", intervention="safe summary",
         )
         with tempfile.TemporaryDirectory() as temp, patch.dict(
             os.environ, {"XDG_STATE_HOME": temp}
@@ -401,7 +409,169 @@ class EventTests(unittest.TestCase):
                 notify.dispatch(event, path)
             push.assert_called_once_with(
                 config, "Claude Code · Owner action needed", "safe summary",
+                cooperative=True,
             )
+
+    def test_owner_intervention_only_releases_definite_delivery_failures(self):
+        config = {
+            "pushover": {"token": "A" * 30, "user": "B" * 30},
+            "agents": {"claude": {"owner_intervention": True}},
+        }
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ):
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            for error in (
+                URLError(notify.DeliveryConnectionFailed("connection failed before send")),
+                notify.DeliveryRejected("provider rejected"),
+                HTTPError("https://api.pushover.net", 401, "unauthorized", None, None),
+            ):
+                event = notify.Event(
+                    "claude", "owner_intervention", "session", "/project",
+                    f"prompt:{type(error).__name__}", intervention="safe summary",
+                )
+                with patch.object(notify, "notification",
+                                  return_value=("title", "safe summary")), \
+                        patch.object(notify, "push", side_effect=error) as push:
+                    with self.assertRaises(type(error)):
+                        notify.dispatch(event, path)
+                    push.side_effect = None
+                    notify.dispatch(event, path)
+                    self.assertEqual(push.call_count, 2)
+
+            ambiguous = notify.Event(
+                "claude", "owner_intervention", "session", "/project",
+                "prompt:ambiguous", intervention="safe summary",
+            )
+            with patch.object(notify, "notification",
+                              return_value=("title", "safe summary")), \
+                    patch.object(notify, "push", side_effect=URLError("private token")) as push:
+                with self.assertRaises(URLError):
+                    notify.dispatch(ambiguous, path)
+                notify.dispatch(ambiguous, path)
+                push.assert_called_once()
+
+    def test_claude_hook_adapter_dispatches_waited_notification_once(self):
+        config = {
+            "pushover": {"token": "A" * 30, "user": "B" * 30},
+            "agents": {"claude": {"owner_intervention": True}},
+        }
+        payload = claude(
+            "Notification", notification_type="permission_prompt", prompt_id="prompt-1",
+            agent_type="reviewer", message="private tool details",
+        )
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ):
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            output, errors = io.StringIO(), io.StringIO()
+            with patch.object(notify, "claude_cli_process", return_value=True), \
+                    patch.object(notify, "push") as push, \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                for _ in range(2):
+                    with patch.object(
+                        notify.sys, "stdin",
+                        types.SimpleNamespace(buffer=io.BytesIO(bytes_record(payload))),
+                    ):
+                        notify.hook(path)
+            push.assert_called_once()
+            self.assertTrue(push.call_args.kwargs["cooperative"])
+            self.assertNotIn("private tool details", str(push.call_args))
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(errors.getvalue(), "")
+
+    def test_claude_hook_opt_out_and_failed_delivery_are_private(self):
+        disabled = {"agents": {"claude": {"owner_intervention": False}}}
+        enabled = {
+            "pushover": {"token": "A" * 30, "user": "B" * 30},
+            "agents": {"claude": {"owner_intervention": True}},
+        }
+        payload = claude(
+            "Notification", notification_type="permission_prompt", prompt_id="prompt-1",
+        )
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ):
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(disabled))
+            path.chmod(0o600)
+            with patch.object(notify, "claude_cli_process", return_value=True), \
+                    patch.object(notify, "push") as push, \
+                    patch.object(
+                        notify.sys, "stdin",
+                        types.SimpleNamespace(buffer=io.BytesIO(bytes_record(payload))),
+                    ):
+                notify.hook(path)
+            push.assert_not_called()
+            self.assertFalse(notify.state_path().exists())
+
+            path.write_text(json.dumps(enabled))
+            path.chmod(0o600)
+            errors = io.StringIO()
+            with patch.object(notify, "claude_cli_process", return_value=True), \
+                    patch.object(notify, "push", side_effect=URLError("private token")) as push, \
+                    contextlib.redirect_stderr(errors):
+                for _ in range(2):
+                    with patch.object(
+                        notify.sys, "stdin",
+                        types.SimpleNamespace(buffer=io.BytesIO(bytes_record(payload))),
+                    ):
+                        notify.hook(path)
+            push.assert_called_once()
+            self.assertIn("provider outcome is unknown", errors.getvalue())
+            self.assertNotIn("private token", errors.getvalue())
+
+    def test_claude_main_agent_type_injects_instruction_and_sdk_print_are_excluded(self):
+        config = {"agents": {"claude": {"completion": True}}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            output = io.StringIO()
+            payload = claude("UserPromptSubmit", agent_type="reviewer")
+            with patch.object(notify, "claude_cli_process", return_value=True), \
+                    patch.object(
+                        notify.sys, "stdin",
+                        types.SimpleNamespace(buffer=io.BytesIO(bytes_record(payload))),
+                    ), contextlib.redirect_stdout(output):
+                notify.hook(path)
+            self.assertIn(notify.MARKER, json.loads(output.getvalue())[
+                "hookSpecificOutput"]["additionalContext"])
+
+            for entrypoint in ("sdk-ts", "cli"):
+                with self.subTest(entrypoint=entrypoint), contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.dict(
+                        os.environ, {"CLAUDE_CODE_ENTRYPOINT": entrypoint},
+                    ))
+                    if entrypoint == "cli":
+                        stack.enter_context(patch.object(notify.os, "getppid", return_value=42))
+                        stack.enter_context(patch.object(
+                            Path, "read_bytes", return_value=b"/usr/bin/claude\0-p\0",
+                        ))
+                        stack.enter_context(patch.object(Path, "read_text", return_value="claude"))
+                    dispatch = stack.enter_context(patch.object(notify, "guarded_dispatch"))
+                    stack.enter_context(patch.object(
+                        notify.sys, "stdin",
+                        types.SimpleNamespace(buffer=io.BytesIO(bytes_record(claude(
+                            "Notification", notification_type="permission_prompt",
+                        )))),
+                    ))
+                    notify.hook(path)
+                    dispatch.assert_not_called()
+
+    def test_codex_owner_intervention_setting_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps({
+                "agents": {"codex": {"owner_intervention": True}},
+            }))
+            path.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "agents.codex.owner_intervention"):
+                notify.load_config(path, require_credentials=False)
 
     def test_structured_resets_and_equivalent_display_formats(self):
         details = {"resets_at": 1768477200}

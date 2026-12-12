@@ -34,13 +34,16 @@ AGENTS = ("codex", "claude")
 NAMES = {"codex": "Codex", "claude": "Claude Code"}
 CATEGORIES = ("completion", "usage_limit", "owner_intervention")
 CLAUDE_HOOKS = {
-    "UserPromptSubmit": None,
-    "Stop": None,
-    "StopFailure": None,
-    "PermissionRequest": None,
-    "Elicitation": None,
-    "PreToolUse": "AskUserQuestion",
+    "UserPromptSubmit": ((None, False),),
+    "Stop": ((None, False),),
+    "StopFailure": ((None, False),),
+    "Notification": (
+        ("permission_prompt", True),
+        ("elicitation_dialog", True),
+        ("elicitation_url_dialog", True),
+    ),
 }
+CLAUDE_LEGACY_HOOKS = ("PermissionRequest", "Elicitation", "PreToolUse")
 MARKER = "[[agent-notify:complete]]"
 INSTRUCTION = (
     "For the local assignment notification, append the following exact standalone "
@@ -107,9 +110,12 @@ def load_config(path, require_credentials=True, *, validate_agents=True):
     settings = data.get("agents", {})
     if not isinstance(settings, dict) or settings.keys() - set(AGENTS):
         raise ValueError("agents must contain only codex and claude settings")
-    for settings_by_agent in settings.values():
-        if (not isinstance(settings_by_agent, dict)
-                or settings_by_agent.keys() - {*CATEGORIES, "include_summary"}
+    for agent, settings_by_agent in settings.items():
+        if not isinstance(settings_by_agent, dict):
+            raise ValueError("agent category and summary settings must be booleans")
+        if agent == "codex" and "owner_intervention" in settings_by_agent:
+            raise ValueError("agents.codex.owner_intervention is unsupported; use agents.claude")
+        if (settings_by_agent.keys() - {*CATEGORIES, "include_summary"}
                 or any(type(value) is not bool for value in settings_by_agent.values())):
             raise ValueError("agent category and summary settings must be booleans")
     return data
@@ -182,16 +188,8 @@ def claude_main(payload):
     path = clean(payload.get("transcript_path"))
     return (bool(clean(payload.get("session_id"))) and not any(payload.get(key) for key in (
         "agent_id", "agent_transcript_path", "parent_session_id", "is_sidechain",
-        "teammate_name", "is_subprocess", "agent_type",
+        "teammate_name", "is_subprocess",
     )) and "subagents" not in Path(path).parts)
-
-
-def claude_intervention_identity(payload, kind, fallback):
-    identifier = clean(payload.get("elicitation_id" if kind == "Elicitation" else "tool_use_id"))
-    if identifier:
-        return f"{kind}:{identifier}"
-    encoded = json.dumps(fallback, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return f"{kind}:{hashlib.sha256(encoded.encode()).hexdigest()}"
 
 
 AUTH_FAILURES = {
@@ -199,6 +197,11 @@ AUTH_FAILURES = {
     "oauth_org_not_allowed": "Claude Code needs access restored for this organization.",
     "account_on_hold": "The Claude account is on hold; its owner or administrator must act.",
     "cloud_credential_error": "Claude Code could not access its cloud-provider credentials.",
+}
+CLAUDE_WAIT_NOTIFICATIONS = {
+    "permission_prompt": "Claude Code is waiting for a permission decision.",
+    "elicitation_dialog": "Claude Code is waiting for input from an MCP server.",
+    "elicitation_url_dialog": "Claude Code is waiting for a browser-based MCP input step.",
 }
 
 
@@ -224,50 +227,30 @@ def claude_event(payload):
             return quota_event("claude", session, cwd, fields, " ".join(evidence))
         auth_message = AUTH_FAILURES.get(error) if isinstance(error, str) else None
         if auth_message:
-            turn = clean(payload.get("turn_id")) or claude_identity(payload)
-            identity = hashlib.sha256(
-                json.dumps([error, turn], ensure_ascii=False).encode()
-            ).hexdigest()
+            turn = clean(payload.get("turn_id")) or clean(payload.get("prompt_id"))
+            if turn:
+                identity = f"prompt:{turn}"
+            else:
+                transcript_identity = claude_identity(payload)
+                if (transcript_identity
+                        and transcript_identity != clean(payload.get("last_assistant_message"))):
+                    identity = f"prompt:{transcript_identity}"
+                else:
+                    fallback = hashlib.sha256(json.dumps(
+                        [error, clean(payload.get("last_assistant_message"))],
+                        ensure_ascii=False,
+                    ).encode()).hexdigest()
+                    identity = f"fallback:stopfailure:{fallback}"
             return Event("claude", "owner_intervention", session, cwd,
-                         f"StopFailure:{identity}", intervention=auth_message)
-    if kind == "PermissionRequest":
-        if clean(payload.get("permission_mode")) == "dontAsk":
+                         identity, intervention=auth_message)
+    if kind == "Notification":
+        notification_type = clean(payload.get("notification_type"))
+        message = CLAUDE_WAIT_NOTIFICATIONS.get(notification_type)
+        if not message:
             return None
-        tool = clean(payload.get("tool_name"))
-        tool_input = payload.get("tool_input")
-        if not tool or not isinstance(tool_input, dict) or tool == "AskUserQuestion":
-            return None
-        identity = claude_intervention_identity(
-            payload, kind, [tool, tool_input, clean(payload.get("permission_mode"))]
-        )
-        return Event("claude", "owner_intervention", session, cwd, identity,
-                     intervention="Claude Code is waiting for a permission decision.")
-    if kind == "PreToolUse":
-        tool_input = payload.get("tool_input")
-        if (clean(payload.get("tool_name")) != "AskUserQuestion"
-                or not isinstance(tool_input, dict)
-                or clean(payload.get("permission_mode")) == "dontAsk"):
-            return None
-        identity = claude_intervention_identity(
-            payload, kind, [payload.get("tool_name"), tool_input]
-        )
-        return Event("claude", "owner_intervention", session, cwd, identity,
-                     intervention="Claude Code is waiting for your answer to a clarification question.")
-    if kind == "Elicitation":
-        server = clean(payload.get("mcp_server_name"))
-        if not server:
-            return None
-        mode = clean(payload.get("mode"))
-        mode = mode if mode in ("form", "url") else "input"
-        identity = claude_intervention_identity(
-            payload, kind, [
-                server, mode, payload.get("message"), payload.get("url"),
-                payload.get("requested_schema"),
-            ]
-        )
-        message = ("Claude Code is waiting for a browser-based MCP input step."
-                   if mode == "url"
-                   else "Claude Code is waiting for input from an MCP server.")
+        prompt_id = clean(payload.get("prompt_id"))
+        identity = (f"prompt:{notification_type}:{prompt_id}" if prompt_id
+                    else f"fallback:notification:{notification_type}")
         return Event("claude", "owner_intervention", session, cwd, identity,
                      intervention=message)
     if kind == "Stop" and not payload.get("background_tasks") and not payload.get("session_crons"):
@@ -400,6 +383,17 @@ class DeliveryConnectionFailed(OSError):
     """Connection setup failed before the notification POST was written."""
 
 
+def delivery_connection_failed(error):
+    return (isinstance(error, DeliveryConnectionFailed)
+            or isinstance(error, URLError)
+            and isinstance(error.reason, DeliveryConnectionFailed))
+
+
+def provider_rejected(error):
+    return (isinstance(error, DeliveryRejected)
+            or isinstance(error, HTTPError) and 400 <= error.code < 500)
+
+
 class CooperativeConnection(HTTPSConnection):
     def connect(self):
         try:
@@ -481,7 +475,7 @@ def reserve(event, now=None):
         ttl = DAYS_30
     elif event.category == "owner_intervention":
         parts.append(event.identity)
-        ttl = DAYS_30
+        ttl = DAYS_30 if event.identity.startswith("prompt:") else 1800
     else:
         window, ttl = quota_window(event.reset, now)
         parts.append(window)
@@ -493,6 +487,17 @@ def reserve(event, now=None):
                                      (digest, now + ttl)).rowcount)
 
 
+def release_reservation(event):
+    if event.category != "owner_intervention":
+        return
+    digest = hashlib.sha256(json.dumps(
+        [event.agent, event.category, event.session, event.identity]
+    ).encode()).hexdigest()
+    root = state_path()
+    with sqlite3.connect(root / "events.sqlite", timeout=5) as database:
+        database.execute("DELETE FROM sent WHERE id = ?", (digest,))
+
+
 def dispatch(event, path):
     if event is None:
         return
@@ -500,8 +505,17 @@ def dispatch(event, path):
     if not enabled(config, event.agent, event.category):
         return
     config = load_config(path)
+    title, message = notification(event, config)
     if reserve(event):
-        push(config, *notification(event, config))
+        try:
+            if event.category == "owner_intervention":
+                push(config, title, message, cooperative=True)
+            else:
+                push(config, title, message)
+        except (DeliveryConnectionFailed, DeliveryRejected, URLError) as error:
+            if provider_rejected(error) or delivery_connection_failed(error):
+                release_reservation(event)
+            raise
 
 
 def event_timestamp(record):
@@ -567,8 +581,18 @@ def guarded_dispatch(event, path):
         collect_usage(path, event=event)
     try:
         dispatch(event, path)
-    except (OSError, ValueError, sqlite3.Error, URLError):
-        print("agent-notify: delivery failed; run agent-notify doctor", file=sys.stderr)
+    except (OSError, ValueError, sqlite3.Error, URLError) as error:
+        if event is not None and event.category == "owner_intervention":
+            if delivery_connection_failed(error):
+                result = "connection failed before sending"
+            elif provider_rejected(error):
+                result = "Pushover rejected the message"
+            else:
+                result = "provider outcome is unknown"
+            print(f"agent-notify: Claude owner-intervention delivery failed ({result}); "
+                  "run agent-notify doctor", file=sys.stderr)
+        else:
+            print("agent-notify: delivery failed; run agent-notify doctor", file=sys.stderr)
 
 
 def watch(codex_home, path):
@@ -1947,11 +1971,14 @@ def doctor(path):
             ok = not doc.get("disableAllHooks") and all(
                 any(
                     item.get("command") == installed["claude_command"]
-                    and (matcher is None or group.get("matcher") == matcher)
+                    and item.get("type") == "command"
+                    and item.get("async", False) is async_hook
+                    and group.get("matcher") == matcher
                     for group in hooks.get(event, [])
                     for item in group.get("hooks", [])
                 )
-                for event, matcher in CLAUDE_HOOKS.items()
+                for event, configurations in CLAUDE_HOOKS.items()
+                for matcher, async_hook in configurations
             )
             print("Claude Code hooks:", "registered" if ok else "missing or disabled")
         else:
