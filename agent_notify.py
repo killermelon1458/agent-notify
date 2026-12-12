@@ -34,16 +34,21 @@ AGENTS = ("codex", "claude")
 NAMES = {"codex": "Codex", "claude": "Claude Code"}
 CATEGORIES = ("completion", "usage_limit", "owner_intervention")
 CLAUDE_HOOKS = {
-    "UserPromptSubmit": ((None, False),),
-    "Stop": ((None, False),),
-    "StopFailure": ((None, False),),
+    "UserPromptSubmit": ((None, False, 20),),
+    "Stop": ((None, False, 20),),
+    "StopFailure": ((None, False, 20),),
     "Notification": (
-        ("permission_prompt", True),
-        ("elicitation_dialog", True),
-        ("elicitation_url_dialog", True),
+        ("permission_prompt", True, 75),
+        ("elicitation_dialog", True, 75),
+        ("elicitation_url_dialog", True, 75),
     ),
 }
 CLAUDE_LEGACY_HOOKS = ("PermissionRequest", "Elicitation", "PreToolUse")
+OWNER_RETRY_DELAYS = (15, 30)
+OWNER_RETRY_BUDGET = 60
+OWNER_FAILURES_FILE = "owner-intervention-failures.jsonl"
+MAX_OWNER_FAILURE_LINES = 500
+MAX_OWNER_FAILURE_BYTES = 256 * 1024
 MARKER = "[[agent-notify:complete]]"
 INSTRUCTION = (
     "For the local assignment notification, append the following exact standalone "
@@ -136,6 +141,7 @@ class Event:
     summary: str = ""
     reset: str = ""
     intervention: str = ""
+    retry_async: bool = False
 
 
 def completion_summary(message):
@@ -199,7 +205,7 @@ AUTH_FAILURES = {
     "cloud_credential_error": "Claude Code could not access its cloud-provider credentials.",
 }
 CLAUDE_WAIT_NOTIFICATIONS = {
-    "permission_prompt": "Claude Code is waiting for a permission decision.",
+    "permission_prompt": "Claude Code is waiting for your decision or answer.",
     "elicitation_dialog": "Claude Code is waiting for input from an MCP server.",
     "elicitation_url_dialog": "Claude Code is waiting for a browser-based MCP input step.",
 }
@@ -252,7 +258,7 @@ def claude_event(payload):
         identity = (f"prompt:{notification_type}:{prompt_id}" if prompt_id
                     else f"fallback:notification:{notification_type}")
         return Event("claude", "owner_intervention", session, cwd, identity,
-                     intervention=message)
+                     intervention=message, retry_async=True)
     if kind == "Stop" and not payload.get("background_tasks") and not payload.get("session_crons"):
         summary = completion_summary(payload.get("last_assistant_message"))
         if summary is not None:
@@ -498,24 +504,157 @@ def release_reservation(event):
         database.execute("DELETE FROM sent WHERE id = ?", (digest,))
 
 
+def record_owner_failure(event, classification, attempts):
+    classifications = {
+        "configuration_error",
+        "connection_failed",
+        "connection_exhausted",
+        "provider_rejected",
+        "unknown_outcome",
+    }
+    if event.category != "owner_intervention" or classification not in classifications:
+        return
+    record = {
+        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "category": "owner_intervention",
+        "source": "interactive" if event.retry_async else "terminal",
+        "failure": classification,
+        "attempts": attempts,
+    }
+    encoded = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    root = state_path()
+    path = root / OWNER_FAILURES_FILE
+    lock_path = root / f"{OWNER_FAILURES_FILE}.lock"
+    temporary = None
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise OSError("private diagnostic directory unavailable")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.chmod(root, 0o700)
+
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(lock_fd, "r+b") as lock:
+            info = os.fstat(lock.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise OSError("private diagnostic lock unavailable")
+            os.fchmod(lock.fileno(), 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                try:
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                except FileNotFoundError:
+                    existing = b""
+                else:
+                    with os.fdopen(fd, "rb") as current:
+                        info = os.fstat(current.fileno())
+                        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                            raise OSError("private diagnostic file unavailable")
+                        os.fchmod(current.fileno(), 0o600)
+                        if info.st_size > MAX_OWNER_FAILURE_BYTES:
+                            current.seek(info.st_size - MAX_OWNER_FAILURE_BYTES)
+                            current.readline()
+                        existing = current.read(MAX_OWNER_FAILURE_BYTES + 1)
+
+                lines = [line for line in existing.splitlines(keepends=True)
+                         if line.endswith(b"\n")]
+                lines.append(encoded)
+                while (len(lines) > MAX_OWNER_FAILURE_LINES
+                       or sum(map(len, lines)) > MAX_OWNER_FAILURE_BYTES):
+                    lines.pop(0)
+                contents = b"".join(lines)
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", dir=root, delete=False
+                ) as output:
+                    temporary = Path(output.name)
+                    os.fchmod(output.fileno(), 0o600)
+                    output.write(contents)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temporary, path)
+                temporary = None
+                directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    except (OSError, ValueError, TypeError):
+        try:
+            print("agent-notify: could not write private owner-intervention diagnostic",
+                  file=sys.stderr)
+        except OSError:
+            pass
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def finish_owner_failure(event, classification, attempts, *, release):
+    if release:
+        try:
+            release_reservation(event)
+        finally:
+            record_owner_failure(event, classification, attempts)
+    else:
+        record_owner_failure(event, classification, attempts)
+
+
+def dispatch_owner_intervention(event, config, title, message):
+    if not reserve(event):
+        return
+    retry = event.retry_async
+    maximum_attempts = len(OWNER_RETRY_DELAYS) + 1 if retry else 1
+    deadline = time.monotonic() + OWNER_RETRY_BUDGET if retry else None
+    last_connection_error = None
+    for attempt in range(1, maximum_attempts + 1):
+        if retry and attempt > 1 and time.monotonic() >= deadline:
+            finish_owner_failure(
+                event, "connection_exhausted", attempt - 1, release=True,
+            )
+            raise last_connection_error
+        try:
+            push(config, title, message, cooperative=True)
+            return
+        except (OSError, ValueError, URLError) as error:
+            if delivery_connection_failed(error):
+                if retry and attempt < maximum_attempts:
+                    delay = OWNER_RETRY_DELAYS[attempt - 1]
+                    if time.monotonic() + delay < deadline:
+                        last_connection_error = error
+                        time.sleep(delay)
+                        continue
+                classification = "connection_exhausted" if retry else "connection_failed"
+                finish_owner_failure(event, classification, attempt, release=True)
+            elif provider_rejected(error):
+                finish_owner_failure(event, "provider_rejected", attempt, release=True)
+            else:
+                finish_owner_failure(event, "unknown_outcome", attempt, release=False)
+            raise
+
+
 def dispatch(event, path):
     if event is None:
         return
     config = load_config(path, require_credentials=False)
     if not enabled(config, event.agent, event.category):
         return
-    config = load_config(path)
+    try:
+        config = load_config(path)
+    except (OSError, ValueError):
+        if event.category == "owner_intervention":
+            record_owner_failure(event, "configuration_error", 0)
+        raise
     title, message = notification(event, config)
-    if reserve(event):
-        try:
-            if event.category == "owner_intervention":
-                push(config, title, message, cooperative=True)
-            else:
-                push(config, title, message)
-        except (DeliveryConnectionFailed, DeliveryRejected, URLError) as error:
-            if provider_rejected(error) or delivery_connection_failed(error):
-                release_reservation(event)
-            raise
+    if event.category == "owner_intervention":
+        dispatch_owner_intervention(event, config, title, message)
+    elif reserve(event):
+        push(config, title, message)
 
 
 def event_timestamp(record):
@@ -1973,12 +2112,13 @@ def doctor(path):
                     item.get("command") == installed["claude_command"]
                     and item.get("type") == "command"
                     and item.get("async", False) is async_hook
+                    and item.get("timeout") == timeout
                     and group.get("matcher") == matcher
                     for group in hooks.get(event, [])
                     for item in group.get("hooks", [])
                 )
                 for event, configurations in CLAUDE_HOOKS.items()
-                for matcher, async_hook in configurations
+                for matcher, async_hook, timeout in configurations
             )
             print("Claude Code hooks:", "registered" if ok else "missing or disabled")
         else:

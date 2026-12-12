@@ -7,13 +7,14 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs
 
@@ -262,10 +263,10 @@ class EventTests(unittest.TestCase):
         result = notify.claude_event(permission)
         self.assertEqual(result.category, "owner_intervention")
         self.assertEqual(result.identity, "prompt:permission_prompt:prompt-1")
-        self.assertIn("permission decision", result.intervention)
+        self.assertTrue(result.retry_async)
         title, body = notify.notification(result, {})
         self.assertIn("Owner action needed", title)
-        self.assertIn("Claude Code is waiting for a permission decision.", body)
+        self.assertIn("Claude Code is waiting for your decision or answer.", body)
         self.assertNotIn("private tool", body)
         self.assertNotIn("private title", body)
 
@@ -295,6 +296,7 @@ class EventTests(unittest.TestCase):
                 ))
                 self.assertEqual(result.category, "owner_intervention")
                 self.assertEqual(result.identity, "prompt:prompt-auth")
+                self.assertFalse(result.retry_async)
                 self.assertNotIn("private API error details", notify.notification(result, {})[1])
         for error in ("rate_limit", "server_error", "invalid_request", "unknown"):
             with self.subTest(error=error):
@@ -452,6 +454,288 @@ class EventTests(unittest.TestCase):
                     notify.dispatch(ambiguous, path)
                 notify.dispatch(ambiguous, path)
                 push.assert_called_once()
+
+    def test_interactive_owner_retries_connection_setup_and_holds_one_reservation(self):
+        config = {
+            "pushover": {"token": "A" * 30, "user": "B" * 30},
+            "agents": {"claude": {"owner_intervention": True}},
+        }
+        event = notify.Event(
+            "claude", "owner_intervention", "session", "/project",
+            "prompt:permission_prompt:private-prompt-id",
+            intervention="safe summary", retry_async=True,
+        )
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ):
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+
+            def during_backoff(delay):
+                self.assertEqual(delay, 15)
+                self.assertFalse(notify.reserve(event))
+                notify.dispatch(event, path)
+
+            with patch.object(notify, "notification", return_value=("title", "safe summary")), \
+                    patch.object(notify, "push", side_effect=[
+                        URLError(notify.DeliveryConnectionFailed("private transport detail")),
+                        None,
+                    ]) as push, \
+                    patch.object(notify.time, "sleep", side_effect=during_backoff) as sleep:
+                notify.dispatch(event, path)
+            self.assertEqual(push.call_count, 2)
+            sleep.assert_called_once_with(15)
+
+    def test_interactive_owner_exhaustion_releases_and_records_safe_diagnostics(self):
+        config = {
+            "pushover": {"token": "A" * 30, "user": "B" * 30},
+            "agents": {"claude": {"owner_intervention": True}},
+        }
+        event = notify.Event(
+            "claude", "owner_intervention", "session", "/project",
+            "prompt:permission_prompt:private-prompt-id",
+            intervention="safe summary", retry_async=True,
+        )
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ):
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            failure = URLError(notify.DeliveryConnectionFailed("private transport detail"))
+            with patch.object(notify, "notification", return_value=("title", "safe summary")), \
+                    patch.object(notify, "push", side_effect=[failure] * 3) as push, \
+                    patch.object(notify.time, "sleep") as sleep:
+                with self.assertRaises(URLError):
+                    notify.dispatch(event, path)
+            self.assertEqual(push.call_count, 3)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [15, 30])
+            self.assertTrue(notify.reserve(event))
+
+            diagnostic = notify.state_path() / notify.OWNER_FAILURES_FILE
+            self.assertEqual(stat.S_IMODE(notify.state_path().stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(diagnostic.stat().st_mode), 0o600)
+            records = [json.loads(line) for line in diagnostic.read_text().splitlines()]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["failure"], "connection_exhausted")
+            self.assertEqual(records[0]["attempts"], 3)
+            self.assertEqual(records[0]["source"], "interactive")
+            self.assertEqual(
+                set(records[0]),
+                {"timestamp", "category", "source", "failure", "attempts"},
+            )
+            self.assertNotIn("private-prompt-id", diagnostic.read_text())
+            self.assertNotIn("private transport detail", diagnostic.read_text())
+
+    def test_interactive_owner_retry_budget_prevents_late_attempt(self):
+        config = {
+            "pushover": {"token": "A" * 30, "user": "B" * 30},
+            "agents": {"claude": {"owner_intervention": True}},
+        }
+        event = notify.Event(
+            "claude", "owner_intervention", "session", "/project",
+            "prompt:budget", retry_async=True,
+        )
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ):
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            failure = URLError(notify.DeliveryConnectionFailed("connect failed"))
+            with patch.object(notify, "notification", return_value=("title", "body")), \
+                    patch.object(notify, "push", side_effect=failure) as push, \
+                    patch.object(notify.time, "sleep") as sleep, \
+                    patch.object(notify.time, "monotonic", side_effect=[0, 0, 61]):
+                with self.assertRaises(URLError):
+                    notify.dispatch(event, path)
+            push.assert_called_once()
+            sleep.assert_called_once_with(15)
+            self.assertTrue(notify.reserve(event))
+            record = json.loads(
+                (notify.state_path() / notify.OWNER_FAILURES_FILE).read_text().splitlines()[0]
+            )
+            self.assertEqual(record["attempts"], 1)
+
+    def test_owner_delivery_does_not_retry_ambiguous_rejected_or_terminal_failures(self):
+        config = {
+            "pushover": {"token": "A" * 30, "user": "B" * 30},
+            "agents": {"claude": {"owner_intervention": True}},
+        }
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ):
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            cases = (
+                (
+                    "ambiguous",
+                    notify.Event(
+                        "claude", "owner_intervention", "session", "/project",
+                        "prompt:ambiguous", retry_async=True,
+                    ),
+                    URLError("response read failed"),
+                    False,
+                ),
+                (
+                    "server-error",
+                    notify.Event(
+                        "claude", "owner_intervention", "session", "/project",
+                        "prompt:server-error", retry_async=True,
+                    ),
+                    HTTPError("https://api.pushover.net", 503, "unavailable", None, None),
+                    False,
+                ),
+                (
+                    "malformed-response",
+                    notify.Event(
+                        "claude", "owner_intervention", "session", "/project",
+                        "prompt:malformed", retry_async=True,
+                    ),
+                    ValueError("private malformed response"),
+                    False,
+                ),
+                (
+                    "terminal",
+                    notify.Event(
+                        "claude", "owner_intervention", "session", "/project",
+                        "prompt:terminal",
+                    ),
+                    URLError(notify.DeliveryConnectionFailed("connect failed")),
+                    True,
+                ),
+                (
+                    "rejected",
+                    notify.Event(
+                        "claude", "owner_intervention", "session", "/project",
+                        "prompt:rejected", retry_async=True,
+                    ),
+                    notify.DeliveryRejected("provider rejected"),
+                    True,
+                ),
+            )
+            for name, event, failure, released in cases:
+                with self.subTest(name=name), \
+                        patch.object(notify, "notification", return_value=("title", "body")), \
+                        patch.object(notify, "push", side_effect=failure) as push, \
+                        patch.object(notify.time, "sleep") as sleep:
+                    with self.assertRaises(type(failure)):
+                        notify.dispatch(event, path)
+                    push.assert_called_once()
+                    sleep.assert_not_called()
+                    self.assertEqual(notify.reserve(event), released)
+
+    def test_interactive_owner_retains_reservation_after_later_ambiguous_result(self):
+        config = {
+            "pushover": {"token": "A" * 30, "user": "B" * 30},
+            "agents": {"claude": {"owner_intervention": True}},
+        }
+        event = notify.Event(
+            "claude", "owner_intervention", "session", "/project",
+            "prompt:late-ambiguous", retry_async=True,
+        )
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ):
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            connection_error = URLError(notify.DeliveryConnectionFailed("connect failed"))
+            ambiguous_error = URLError("response read failed")
+            with patch.object(notify, "notification", return_value=("title", "body")), \
+                    patch.object(notify, "push",
+                                 side_effect=[connection_error, ambiguous_error]) as push, \
+                    patch.object(notify.time, "sleep") as sleep:
+                with self.assertRaises(URLError):
+                    notify.dispatch(event, path)
+            self.assertEqual(push.call_count, 2)
+            sleep.assert_called_once_with(15)
+            self.assertFalse(notify.reserve(event))
+            record = json.loads(
+                (notify.state_path() / notify.OWNER_FAILURES_FILE).read_text().splitlines()[0]
+            )
+            self.assertEqual(record["failure"], "unknown_outcome")
+            self.assertEqual(record["attempts"], 2)
+
+    def test_non_owner_delivery_keeps_single_attempt_behavior(self):
+        config = {"pushover": {"token": "A" * 30, "user": "B" * 30}}
+        event = notify.Event("claude", "completion", "session", "/project", "turn")
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ):
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            failure = URLError(notify.DeliveryConnectionFailed("connect failed"))
+            with patch.object(notify, "notification", return_value=("title", "body")), \
+                    patch.object(notify, "push", side_effect=failure) as push, \
+                    patch.object(notify.time, "sleep") as sleep:
+                with self.assertRaises(URLError):
+                    notify.dispatch(event, path)
+            push.assert_called_once_with(config, "title", "body")
+            sleep.assert_not_called()
+            self.assertFalse(notify.reserve(event))
+
+    def test_owner_failure_diagnostic_retention_and_write_failure_are_safe(self):
+        event = notify.Event(
+            "claude", "owner_intervention", "session", "/project",
+            "prompt:do-not-persist-this",
+            retry_async=True,
+        )
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ), patch.object(notify, "MAX_OWNER_FAILURE_LINES", 3), \
+                patch.object(notify, "MAX_OWNER_FAILURE_BYTES", 4096):
+            for attempt in range(7):
+                notify.record_owner_failure(event, "unknown_outcome", attempt)
+            diagnostic = notify.state_path() / notify.OWNER_FAILURES_FILE
+            self.assertEqual(len(diagnostic.read_text().splitlines()), 3)
+            self.assertEqual(json.loads(diagnostic.read_text().splitlines()[-1])["attempts"], 6)
+            self.assertNotIn("do-not-persist-this", diagnostic.read_text())
+
+        config = {
+            "pushover": {"token": "A" * 30, "user": "B" * 30},
+            "agents": {"claude": {"owner_intervention": True}},
+        }
+        failed = notify.Event(
+            "claude", "owner_intervention", "session", "/project",
+            "prompt:private-prompt", retry_async=True,
+        )
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ):
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            connection_error = URLError(notify.DeliveryConnectionFailed("private detail"))
+            stderr = io.StringIO()
+            with patch.object(notify, "notification", return_value=("title", "body")), \
+                    patch.object(notify, "push", side_effect=[connection_error] * 3), \
+                    patch.object(notify.time, "sleep"), \
+                    patch.object(notify.tempfile, "NamedTemporaryFile",
+                                 side_effect=OSError("private filesystem detail")), \
+                    contextlib.redirect_stderr(stderr):
+                notify.guarded_dispatch(failed, path)
+            self.assertTrue(notify.reserve(failed))
+            self.assertNotIn("private detail", stderr.getvalue())
+            self.assertNotIn("private filesystem detail", stderr.getvalue())
+
+    def test_owner_failure_diagnostic_is_bounded_by_bytes(self):
+        event = notify.Event(
+            "claude", "owner_intervention", "session", "/project",
+            retry_async=True,
+        )
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"XDG_STATE_HOME": temp}
+        ), patch.object(notify, "MAX_OWNER_FAILURE_LINES", 500), \
+                patch.object(notify, "MAX_OWNER_FAILURE_BYTES", 300):
+            for attempt in range(10):
+                notify.record_owner_failure(event, "unknown_outcome", attempt)
+            diagnostic = notify.state_path() / notify.OWNER_FAILURES_FILE
+            self.assertLessEqual(diagnostic.stat().st_size, 300)
+            self.assertGreater(len(diagnostic.read_text().splitlines()), 0)
 
     def test_claude_hook_adapter_dispatches_waited_notification_once(self):
         config = {
@@ -712,6 +996,15 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(request.method, "POST")
         self.assertEqual(request.full_url, "https://api.pushover.net/1/messages.json")
         self.assertEqual(parse_qs(request.data.decode())["message"], ["message"])
+
+    def test_cooperative_push_passes_the_socket_timeout(self):
+        config = {"pushover": {"token": "A" * 30, "user": "B" * 30}}
+        opener = MagicMock()
+        opener.open.return_value = io.BytesIO(b'{"status":1}')
+        with patch.object(notify, "build_opener", return_value=opener):
+            notify.push(config, "title", "message", cooperative=True)
+        opener.open.assert_called_once()
+        self.assertEqual(opener.open.call_args.kwargs["timeout"], 5)
 
 
 if __name__ == "__main__":

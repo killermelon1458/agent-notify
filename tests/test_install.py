@@ -75,11 +75,12 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(installed_hooks["PreToolUse"][0], bash_hook)
         command = self.state()["claude_command"]
         for event, configurations in notify.CLAUDE_HOOKS.items():
-            for matcher, async_hook in configurations:
+            for matcher, async_hook, timeout in configurations:
                 self.assertTrue(any(
                     group.get("matcher") == matcher
                     and any(item.get("command") == command
                             and bool(item.get("async", False)) == async_hook
+                            and item.get("timeout") == timeout
                             for item in group.get("hooks", []))
                     for group in installed_hooks[event]
                 ))
@@ -142,11 +143,19 @@ class InstallerTests(unittest.TestCase):
         groups = doc["hooks"]["Notification"]
         permission = next(group for group in groups
                           if group.get("matcher") == "permission_prompt")
+        permission["source"] = "preserve this group metadata"
         permission["matcher"] = ""
         handler = next(item for item in permission["hooks"]
                        if item.get("command") == command)
         handler.pop("async")
+        handler["timeout"] = 1
         permission["hooks"].append({"type": "command", "command": "/unrelated/notification"})
+        elicitation = next(group for group in groups
+                          if group.get("matcher") == "elicitation_dialog")
+        elicitation_handler = next(item for item in elicitation["hooks"]
+                                   if item.get("command") == command)
+        elicitation_handler["async"] = False
+        elicitation_handler["timeout"] = 1
         doc["hooks"]["PermissionRequest"] = [{"matcher": "Bash", "hooks": [
             {"type": "command", "command": command},
             {"type": "command", "command": "/unrelated/permission"},
@@ -164,10 +173,20 @@ class InstallerTests(unittest.TestCase):
             if item.get("command") == command
         )
         self.assertTrue(normalized["async"])
-        self.assertEqual(
-            installed["Notification"][0]["hooks"][-1]["command"],
-            "/unrelated/notification",
+        self.assertEqual(normalized["timeout"], 75)
+        unrelated_group = next(group for group in installed["Notification"]
+                               if group.get("matcher") == "")
+        self.assertEqual(unrelated_group["source"], "preserve this group metadata")
+        self.assertEqual(unrelated_group["hooks"][0]["command"], "/unrelated/notification")
+        repaired_elicitation = next(
+            item
+            for group in installed["Notification"]
+            if group.get("matcher") == "elicitation_dialog"
+            for item in group["hooks"]
+            if item.get("command") == command
         )
+        self.assertTrue(repaired_elicitation["async"])
+        self.assertEqual(repaired_elicitation["timeout"], 75)
         self.assertEqual(
             installed["PermissionRequest"][0]["hooks"][-1]["command"],
             "/unrelated/permission",
@@ -178,6 +197,15 @@ class InstallerTests(unittest.TestCase):
             for group in installed.get(event, [])
             for item in group["hooks"]
         ))
+        config_path = notify.config_path()
+        config = json.loads(config_path.read_text())
+        config["pushover"] = {"token": "A" * 30, "user": "B" * 30}
+        config_path.write_text(json.dumps(config))
+        config_path.chmod(0o600)
+        self.assertEqual(notify.doctor(config_path), 0)
+        stable = settings.read_bytes()
+        self.run_installer("install", agents=["claude"])
+        self.assertEqual(settings.read_bytes(), stable)
         self.run_installer("uninstall", agents=["claude"])
         removed = json.loads(settings.read_text())["hooks"]
         self.assertFalse(any(
@@ -207,6 +235,31 @@ class InstallerTests(unittest.TestCase):
         config_path.chmod(0o600)
         self.assertEqual(notify.doctor(config_path), 0)
         self.assertIn("Claude Code hooks: missing or disabled", self.output.getvalue())
+
+    def test_doctor_rejects_wrong_claude_timeout_and_matcher(self):
+        self.run_installer(agents=["claude"])
+        settings = self.claude / "settings.json"
+        doc = json.loads(settings.read_text())
+        group = next(group for group in doc["hooks"]["Notification"]
+                     if group.get("matcher") == "permission_prompt")
+        group["hooks"][0]["timeout"] = 20
+        settings.write_text(json.dumps(doc))
+        config_path = notify.config_path()
+        config = json.loads(config_path.read_text())
+        config["pushover"] = {"token": "A" * 30, "user": "B" * 30}
+        config_path.write_text(json.dumps(config))
+        config_path.chmod(0o600)
+        self.assertEqual(notify.doctor(config_path), 0)
+        self.assertIn("Claude Code hooks: missing or disabled", self.output.getvalue())
+
+        group["hooks"][0]["timeout"] = 75
+        group["matcher"] = ""
+        settings.write_text(json.dumps(doc))
+        self.assertEqual(notify.doctor(config_path), 0)
+        self.assertEqual(
+            self.output.getvalue().count("Claude Code hooks: missing or disabled"),
+            2,
+        )
 
     def test_cooperative_shared_import_and_independent_removal(self):
         codex = self.codex / "AGENTS.md"

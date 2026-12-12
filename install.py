@@ -133,8 +133,9 @@ def edit_claude(path, command, add, tx, originally_present=True, had_hooks=True)
         found = set()
         for group in groups:
             matcher = group.get("matcher")
-            async_hook = next(
-                (expected_async for expected_matcher, expected_async in configurations
+            expected = next(
+                ((expected_async, timeout)
+                 for expected_matcher, expected_async, timeout in configurations
                  if expected_matcher == matcher),
                 None,
             )
@@ -142,12 +143,13 @@ def edit_claude(path, command, add, tx, originally_present=True, had_hooks=True)
             for item in group["hooks"]:
                 if item.get("command") != command:
                     items.append(item)
-                elif add and async_hook is not None and matcher not in found:
+                elif add and expected is not None and matcher not in found:
+                    async_hook, timeout = expected
                     normalized = {
                         **item,
                         "type": "command",
                         "command": command,
-                        "timeout": 20,
+                        "timeout": timeout,
                     }
                     if async_hook:
                         normalized["async"] = True
@@ -155,16 +157,16 @@ def edit_claude(path, command, add, tx, originally_present=True, had_hooks=True)
                         normalized.pop("async", None)
                     items.append(normalized)
                     found.add(matcher)
-            if len(items) != len(group["hooks"]):
+            if items != group["hooks"]:
                 if items:
                     kept.append({**group, "hooks": items})
             else:
                 kept.append(group)
         if add:
-            for matcher, async_hook in configurations:
+            for matcher, async_hook, timeout in configurations:
                 if matcher in found:
                     continue
-                handler = {"type": "command", "command": command, "timeout": 20}
+                handler = {"type": "command", "command": command, "timeout": timeout}
                 if async_hook:
                     handler["async"] = True
                 group = {"hooks": [handler]}
