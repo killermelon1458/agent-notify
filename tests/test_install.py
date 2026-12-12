@@ -71,6 +71,20 @@ class InstallerTests(unittest.TestCase):
         config = notify.config_path()
         self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
         initial = settings.read_bytes()
+        installed_hooks = json.loads(initial)["hooks"]
+        self.assertEqual(installed_hooks["PreToolUse"][0], bash_hook)
+        for event in ("PermissionRequest", "Elicitation", "PreToolUse"):
+            self.assertTrue(any(
+                any(item.get("command") == self.state()["claude_command"]
+                    for item in group.get("hooks", []))
+                for group in installed_hooks[event]
+            ))
+        self.assertTrue(any(
+            group.get("matcher") == "AskUserQuestion"
+            and any(item.get("command") == self.state()["claude_command"]
+                    for item in group.get("hooks", []))
+            for group in installed_hooks["PreToolUse"]
+        ))
         self.run_installer(agents=["claude"])
         self.assertEqual(settings.read_bytes(), initial)
         self.run_installer(agents=["codex"])
@@ -104,6 +118,17 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(deployed.exists())
         self.assertTrue(config.is_file())
         self.run_installer("uninstall")
+
+    def test_doctor_recognizes_claude_owner_intervention_hooks(self):
+        self.run_installer(agents=["claude"])
+        config_path = notify.config_path()
+        config = json.loads(config_path.read_text())
+        config["pushover"] = {"token": "A" * 30, "user": "B" * 30}
+        config["agents"]["claude"]["owner_intervention"] = False
+        config_path.write_text(json.dumps(config))
+        config_path.chmod(0o600)
+        self.assertEqual(notify.doctor(config_path), 0)
+        self.assertIn("Claude Code hooks: registered", self.output.getvalue())
 
     def test_cooperative_shared_import_and_independent_removal(self):
         codex = self.codex / "AGENTS.md"

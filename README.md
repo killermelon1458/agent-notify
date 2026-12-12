@@ -1,6 +1,6 @@
 # Agent Notify
 
-Agent Notify sends Pushover alerts when Codex invokes its native Stop hook, when Claude Code signals assignment completion, and when a blocking account usage limit ends a turn. It supports interactive Claude Code and Codex CLI sessions on Linux. Each notification names the agent, project, and host. It includes a short completion summary or quota reset and intervention details when available.
+Agent Notify sends Pushover alerts when Codex invokes its native Stop hook, when Claude Code signals assignment completion, and when a blocking account usage limit ends a turn. Claude owner-intervention alerts are also available as an opt-in category. It supports interactive Claude Code and Codex CLI sessions on Linux. Each notification names the agent, project, and host. It includes a short completion summary or quota reset and intervention details when available.
 
 Both agents call local hook commands. A user service reads structured Codex rollout records for account quota failures. Both adapters use the same Python delivery code and SQLite deduplication store. The installer adds a user-level integration for either or both agents. It does not wrap the agent executables or depend on tmux.
 
@@ -39,16 +39,30 @@ Use the configuration path printed by the installer if you have customized XDG p
 
 The installer creates the private file with mode `0600`. Keep the Pushover keys there, outside the repository. The example has blank placeholders. Supply keys through your editor to keep them out of shell history and process arguments. The installer uses the configured `CODEX_HOME` and `CLAUDE_CONFIG_DIR` if present. Use the same environment when installing, updating, running diagnostics, or launching an agent. The command is installed in `~/.local/bin`.
 
-In the `agents` object, set `completion`, `usage_limit`, or `include_summary` to `false` for an agent as desired. All default to `true`. Changes to these options apply when the corresponding notification or Claude prompt hook next runs. Disabling summaries keeps assignment text out of Pushover messages. The local notification store contains only hashed event identities and expiration timestamps. The watcher reads agent logs in place and does not copy them.
+In the `agents` object, set `completion`, `usage_limit`, or `include_summary` to `false` for an agent as desired. These settings default to `true`. Set `agents.claude.owner_intervention` to `true` to receive supported owner-intervention alerts; it defaults to `false`, including when the key is absent from an existing configuration. Changes apply when the corresponding notification or Claude prompt hook next runs. Disabling summaries keeps assignment text out of Pushover messages. The local notification store contains only hashed event identities and expiration timestamps. The watcher reads agent logs in place and does not copy them.
+
+```json
+{
+  "agents": {
+    "claude": {
+      "completion": true,
+      "usage_limit": true,
+      "owner_intervention": false,
+      "include_summary": true
+    }
+  }
+}
+```
 
 ## How detection works
 
 - **Claude Code** uses `UserPromptSubmit` to add the completion instructions and `Stop` to check the main agent's final message. It suppresses completion while Claude reports background tasks or scheduled wakeups. `StopFailure` reports a terminal API failure. Its generic rate-limit type includes temporary request limits, so the adapter requires recognized account quota or credit evidence. Claude transcript metadata supplies a prompt ID when the hook does not provide a turn ID. A configured `Monitor`, subagent, teammate, SDK invocation, or print-mode call does not generate a notification through this integration.
+- **Claude owner intervention** is separately opt-in. The native `PermissionRequest` hook signals a tool requiring a permission decision; `PreToolUse` is registered only for the built-in `AskUserQuestion` tool, and `Elicitation` signals an MCP form or browser-based input request. Terminal `StopFailure` events for authentication, organization-access, account-hold, or cloud-credential failures also qualify. Messages contain only fixed safe summaries, never tool arguments, question text, MCP server names, URLs, or raw error details. `dontAsk` permission mode is excluded. Ordinary prose questions, missing-information claims not expressed through `AskUserQuestion` or MCP elicitation, authentication workflows without one of these structured events, `Notification` events (including idle and background-session notices), progress, completion, quota failures, and child-agent events do not produce owner-intervention alerts.
 - **Codex** uses the global native `Stop` hook. Partial handoffs can notify when Codex invokes Stop. The hook uses no response marker or prompt instruction. When the hook provides a local transcript path, a detached process waits for the matching terminal session and turn record. It suppresses interrupted and failed turns, and the quota route takes precedence for a blocking usage limit. If Codex supplies no transcript path, delivery follows the native Stop directly.
 - **Codex quota watcher** reads terminal records from `$CODEX_HOME/sessions`. It accepts a structured `usage_limit_exceeded` failure for a root interactive CLI turn. It skips ordinary completions, temporary throttling, context compaction, subagents, exec sources, and intermediate records. A quota event seen by both the watcher and Stop resolver uses the same shared reservation.
 - **Both integrations** use the Git worktree root as the project name when available. Session and turn identities distinguish parallel local terminals.
 
-Delivery deduplicates before contacting Pushover. Repeated quota failures for the same session and reset window are suppressed. A missing reset uses a 30-minute window. Completion identities are retained for 30 days. A transport failure can drop an alert because an ambiguous network response might already have delivered it.
+Delivery deduplicates before contacting Pushover. Repeated quota failures for the same session and reset window are suppressed. A missing reset uses a 30-minute window. Completion and owner-intervention identities are retained for 30 days. Native tool-use and elicitation identifiers distinguish episodes when supplied. Claude's `PermissionRequest` input has no tool-use ID, so the adapter falls back to a digest of the tool name, input, and permission mode; repeated identical requests in the same session cannot be distinguished from duplicate callbacks and may be coalesced. Elicitation requests without their optional ID use a digest of their request fields. A genuinely different ID or request fingerprint can alert again. The database stores only hashed identities and expirations. A transport failure can drop an alert because an ambiguous network response might already have delivered it.
 
 ## Update, uninstall, and rollback
 
@@ -86,7 +100,7 @@ python3 -m unittest discover -s tests -v
 
 Automated tests use synthetic inputs and a mocked Pushover transport. The installer tests use isolated temporary directories. The test command sends an actual Pushover message and confirms that the API accepted it. To verify completion end to end, open a fresh interactive session and give it a short, explicit assignment that can finish in one turn. Check the device after the agent returns control. Claude completion uses its final marker; Codex completion comes from its native hook. Do not spend down your usage allowance to verify quota detection.
 
-For missing Codex alerts, check the Stop hook and its trust in `/hooks`. For Codex quota alerts, check `systemctl --user status agent-notify-codex.service` and `journalctl --user -u agent-notify-codex.service`. Check that Codex still writes local rollout records under the configured home. For Claude, check that the command hooks appear in `/hooks`, that user hooks are allowed, and that the session has reloaded them. If the test command fails, verify private file mode, both Pushover keys, outbound HTTPS, and any host proxy requirements. Run diagnostics as the same user that runs the CLI.
+For missing Codex alerts, check the Stop hook and its trust in `/hooks`. For Codex quota alerts, check `systemctl --user status agent-notify-codex.service` and `journalctl --user -u agent-notify-codex.service`. Check that Codex still writes local rollout records under the configured home. For Claude, check that the command hooks appear in `/hooks`, that user hooks are allowed, and that the session has reloaded them. For missing Claude owner-intervention alerts, verify the `PermissionRequest`, `Elicitation`, and `PreToolUse` `AskUserQuestion` hooks are present and that `agents.claude.owner_intervention` is `true`. If the test command fails, verify private file mode, both Pushover keys, outbound HTTPS, and any host proxy requirements. Run diagnostics as the same user that runs the CLI.
 
 ## Limitations
 

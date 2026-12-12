@@ -32,7 +32,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 AGENTS = ("codex", "claude")
 NAMES = {"codex": "Codex", "claude": "Claude Code"}
-CATEGORIES = ("completion", "usage_limit")
+CATEGORIES = ("completion", "usage_limit", "owner_intervention")
+CLAUDE_HOOKS = {
+    "UserPromptSubmit": None,
+    "Stop": None,
+    "StopFailure": None,
+    "PermissionRequest": None,
+    "Elicitation": None,
+    "PreToolUse": "AskUserQuestion",
+}
 MARKER = "[[agent-notify:complete]]"
 INSTRUCTION = (
     "For the local assignment notification, append the following exact standalone "
@@ -108,7 +116,8 @@ def load_config(path, require_credentials=True, *, validate_agents=True):
 
 
 def enabled(config, agent, setting):
-    return config.get("agents", {}).get(agent, {}).get(setting, True)
+    default = setting != "owner_intervention"
+    return config.get("agents", {}).get(agent, {}).get(setting, default)
 
 
 @dataclass(frozen=True)
@@ -173,8 +182,24 @@ def claude_main(payload):
     path = clean(payload.get("transcript_path"))
     return (bool(clean(payload.get("session_id"))) and not any(payload.get(key) for key in (
         "agent_id", "agent_transcript_path", "parent_session_id", "is_sidechain",
-        "teammate_name", "is_subprocess",
+        "teammate_name", "is_subprocess", "agent_type",
     )) and "subagents" not in Path(path).parts)
+
+
+def claude_intervention_identity(payload, kind, fallback):
+    identifier = clean(payload.get("elicitation_id" if kind == "Elicitation" else "tool_use_id"))
+    if identifier:
+        return f"{kind}:{identifier}"
+    encoded = json.dumps(fallback, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return f"{kind}:{hashlib.sha256(encoded.encode()).hexdigest()}"
+
+
+AUTH_FAILURES = {
+    "authentication_failed": "Claude Code could not authenticate. Sign in again to continue.",
+    "oauth_org_not_allowed": "Claude Code needs access restored for this organization.",
+    "account_on_hold": "The Claude account is on hold; its owner or administrator must act.",
+    "cloud_credential_error": "Claude Code could not access its cloud-provider credentials.",
+}
 
 
 def claude_event(payload):
@@ -197,6 +222,54 @@ def claude_event(payload):
             if code == "insufficient_credits":
                 fields = {**fields, "requires_credits": True}
             return quota_event("claude", session, cwd, fields, " ".join(evidence))
+        auth_message = AUTH_FAILURES.get(error) if isinstance(error, str) else None
+        if auth_message:
+            turn = clean(payload.get("turn_id")) or claude_identity(payload)
+            identity = hashlib.sha256(
+                json.dumps([error, turn], ensure_ascii=False).encode()
+            ).hexdigest()
+            return Event("claude", "owner_intervention", session, cwd,
+                         f"StopFailure:{identity}", intervention=auth_message)
+    if kind == "PermissionRequest":
+        if clean(payload.get("permission_mode")) == "dontAsk":
+            return None
+        tool = clean(payload.get("tool_name"))
+        tool_input = payload.get("tool_input")
+        if not tool or not isinstance(tool_input, dict) or tool == "AskUserQuestion":
+            return None
+        identity = claude_intervention_identity(
+            payload, kind, [tool, tool_input, clean(payload.get("permission_mode"))]
+        )
+        return Event("claude", "owner_intervention", session, cwd, identity,
+                     intervention="Claude Code is waiting for a permission decision.")
+    if kind == "PreToolUse":
+        tool_input = payload.get("tool_input")
+        if (clean(payload.get("tool_name")) != "AskUserQuestion"
+                or not isinstance(tool_input, dict)
+                or clean(payload.get("permission_mode")) == "dontAsk"):
+            return None
+        identity = claude_intervention_identity(
+            payload, kind, [payload.get("tool_name"), tool_input]
+        )
+        return Event("claude", "owner_intervention", session, cwd, identity,
+                     intervention="Claude Code is waiting for your answer to a clarification question.")
+    if kind == "Elicitation":
+        server = clean(payload.get("mcp_server_name"))
+        if not server:
+            return None
+        mode = clean(payload.get("mode"))
+        mode = mode if mode in ("form", "url") else "input"
+        identity = claude_intervention_identity(
+            payload, kind, [
+                server, mode, payload.get("message"), payload.get("url"),
+                payload.get("requested_schema"),
+            ]
+        )
+        message = ("Claude Code is waiting for a browser-based MCP input step."
+                   if mode == "url"
+                   else "Claude Code is waiting for input from an MCP server.")
+        return Event("claude", "owner_intervention", session, cwd, identity,
+                     intervention=message)
     if kind == "Stop" and not payload.get("background_tasks") and not payload.get("session_crons"):
         summary = completion_summary(payload.get("last_assistant_message"))
         if summary is not None:
@@ -299,7 +372,11 @@ def project_name(cwd):
 
 def notification(event, config):
     name = NAMES[event.agent]
-    label = "Assignment completed" if event.category == "completion" else "Usage limit reached"
+    label = {
+        "completion": "Assignment completed",
+        "usage_limit": "Usage limit reached",
+        "owner_intervention": "Owner action needed",
+    }.get(event.category, "Agent update")
     title = f"{name} · {label}"
     fields = [f"Project: {project_name(event.cwd)[:160]}", f"Host: {socket.gethostname()[:120]}"]
     if event.reset:
@@ -400,6 +477,9 @@ def reserve(event, now=None):
     # Retain a digest only. The transaction commits before network I/O.
     parts = [event.agent, event.category, event.session]
     if event.category == "completion":
+        parts.append(event.identity)
+        ttl = DAYS_30
+    elif event.category == "owner_intervention":
         parts.append(event.identity)
         ttl = DAYS_30
     else:
@@ -1864,9 +1944,15 @@ def doctor(path):
         if agent == "claude":
             doc = json.loads(settings.read_text())
             hooks = doc.get("hooks", {})
-            ok = not doc.get("disableAllHooks") and all(any(item.get("command") == installed["claude_command"]
-                         for group in hooks.get(event, []) for item in group.get("hooks", []))
-                     for event in ("UserPromptSubmit", "Stop", "StopFailure"))
+            ok = not doc.get("disableAllHooks") and all(
+                any(
+                    item.get("command") == installed["claude_command"]
+                    and (matcher is None or group.get("matcher") == matcher)
+                    for group in hooks.get(event, [])
+                    for item in group.get("hooks", [])
+                )
+                for event, matcher in CLAUDE_HOOKS.items()
+            )
             print("Claude Code hooks:", "registered" if ok else "missing or disabled")
         else:
             home = Path(installed["codex_home"])

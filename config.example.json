@@ -12,6 +12,7 @@
     "claude": {
       "completion": true,
       "usage_limit": true,
+      "owner_intervention": false,
       "include_summary": true
     }
   }

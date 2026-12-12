@@ -15,14 +15,13 @@ import tempfile
 import time
 import tomllib
 
-from agent_notify import AGENTS, SCHEDULER, config_path, load_config, state_path, xdg
+from agent_notify import AGENTS, CLAUDE_HOOKS, SCHEDULER, config_path, load_config, state_path, xdg
 
 SOURCE = Path(__file__).resolve().parent
 UNIT = "agent-notify-codex.service"
 START = "<!-- agent-notify:begin -->"
 END = "<!-- agent-notify:end -->"
 SHIM = b"#!/bin/sh\n# Muted by agent-notify migration.\nexit 0\n"
-HOOKS = ("UserPromptSubmit", "Stop", "StopFailure")
 KEYS = {"NOTIFY_PUSHOVER_APP_TOKEN": "token", "NOTIFY_PUSHOVER_MALACHI_USER_KEY": "user"}
 
 
@@ -124,7 +123,7 @@ def edit_claude(path, command, add, tx, originally_present=True, had_hooks=True)
     doc = read_json(path)
     before = copy.deepcopy(doc)
     hooks = doc.setdefault("hooks", {})
-    for event in HOOKS:
+    for event, matcher in CLAUDE_HOOKS.items():
         groups = hooks.get(event, [])
         kept = []
         found = False
@@ -140,7 +139,10 @@ def edit_claude(path, command, add, tx, originally_present=True, had_hooks=True)
                 kept.append(group)
         if add and not found:
             handler = {"type": "command", "command": command, "timeout": 20}
-            kept.append({"hooks": [handler]})
+            group = {"hooks": [handler]}
+            if matcher is not None:
+                group["matcher"] = matcher
+            kept.append(group)
         if kept:
             hooks[event] = kept
         else:
